@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import api from "../../api/axios";
 import { Clock } from "lucide-react";
+import { getDeliveryTypeMeta } from "../../utils/deliveryType";
 
 export default function AdminDeliveries() {
   const [deliveries, setDeliveries] = useState([]);
@@ -344,7 +345,15 @@ export default function AdminDeliveries() {
                           )}
                         </td>
                         <td className="p-3 text-gray-700 font-medium">
-                          {packageName}
+                          <div>{packageName}</div>
+                          {d.Subscription && (() => {
+                            const tMeta = getDeliveryTypeMeta(d);
+                            return (
+                              <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border mt-1 ${tMeta.badgeClass}`}>
+                                <span>{tMeta.icon}</span> {tMeta.label}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="p-3 text-right text-gray-500" onClick={(e) => e.stopPropagation()}>
                           <div className="flex flex-col items-end gap-2">
@@ -388,7 +397,11 @@ export default function AdminDeliveries() {
                               <div className="lg:col-span-2">
                                 <h4 className="text-sm font-semibold text-gray-900 mb-3 border-b pb-2">Delivered Items</h4>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                  {items.map((item, idx) => {
+                                  {items.filter(item => {
+                                    const demanded = parseFloat(item.qty_gm) || 0;
+                                    const delivered = parseFloat(item.packed_qty ?? item.delivered_qty ?? item.qty_gm) || 0;
+                                    return demanded > 0 || delivered > 0;
+                                  }).map((item, idx) => {
                                     const demanded = parseFloat(item.qty_gm) || 0;
                                     const delivered = parseFloat(item.packed_qty ?? item.delivered_qty ?? item.qty_gm) || 0;
                                     const isMissed = delivered === 0 && demanded > 0;

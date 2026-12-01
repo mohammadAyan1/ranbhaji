@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import api from "../../api/axios";
+import { getDeliveryTypeMeta } from "../../utils/deliveryType";
 
 export default function DeliveryHistory() {
   const [history, setHistory] = useState([]);
@@ -223,11 +224,18 @@ export default function DeliveryHistory() {
         </div>
       ) : (
         <div className="space-y-3">
-          {history.map(sched => (
+          {history.map(sched => {
+            const typeMeta = getDeliveryTypeMeta(sched);
+            return (
             <div key={sched.id} className="card">
-              <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                 <div>
-                  <p className="font-semibold text-gray-900">{sched.Subscription?.Package?.name}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-semibold text-gray-900">{sched.Subscription?.Package?.name}</p>
+                    <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${typeMeta.badgeClass}`}>
+                      <span>{typeMeta.icon}</span> {typeMeta.label}
+                    </span>
+                  </div>
                   <p className="text-gray-600 text-sm">Delivered: {sched.actual_delivery_date || sched.scheduled_date}</p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -239,18 +247,22 @@ export default function DeliveryHistory() {
               </div>
               {sched.DeliveryItems?.length > 0 && (
                 <div className="flex flex-wrap gap-2">
-                  {sched.DeliveryItems.map(item => (
+                  {sched.DeliveryItems.filter(item => parseFloat(item.qty_gm || 0) > 0 || parseFloat(item.packed_qty || 0) > 0).map(item => {
+                    const deliveredQty = item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm);
+                    return (
                     <div key={item.id} className="flex items-center gap-1.5">
-                      <span className="bg-gray-100 text-gray-700 text-xs px-2.5 py-1 rounded-lg border border-gray-300">
-                        {item.Product?.name} ({item.qty_gm}g)
+                      <span className={`text-xs px-2.5 py-1 rounded-lg border ${deliveredQty === 0 ? 'bg-red-50 text-red-700 border-red-200' : 'bg-gray-100 text-gray-700 border-gray-300'}`}>
+                        {item.Product?.name} ({deliveredQty === 0 ? `Missed - ${parseFloat(item.qty_gm)}${item.Product?.unit || 'g'}` : `${deliveredQty}${item.Product?.unit || 'g'}`})
                       </span>
                       {returnStatusBadge(item.return_status)}
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </div>
-          ))}
+          );
+          })}
         </div>
       )}
     </div>

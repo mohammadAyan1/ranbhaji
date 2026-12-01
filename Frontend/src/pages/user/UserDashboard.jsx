@@ -3,6 +3,7 @@ import useAuthStore from "../../store/authStore";
 import api from "../../api/axios";
 import { Link } from "react-router-dom";
 import { Wallet, AlertTriangle, Package, ChevronRight, Bell } from "lucide-react";
+import { getDeliveryTypeMeta } from "../../utils/deliveryType";
 
 export default function UserDashboard() {
   const { user } = useAuthStore();
@@ -70,10 +71,19 @@ export default function UserDashboard() {
                 ? `Water: ${schedule.WaterSubscription.Product?.name || schedule.WaterSubscription.product_name || `${schedule.WaterSubscription.water_type} (${schedule.WaterSubscription.container})`} - ${schedule.WaterSubscription.bottles_per_delivery || 1} bottle(s) [${parseFloat(schedule.WaterSubscription.capacity_liters || 1)}L]`
                 : (schedule.Subscription?.Package?.name || "Regular Package");
                 
+              const typeMeta = getDeliveryTypeMeta(schedule);
+
               return (
                 <div key={schedule.id} className="bg-white rounded-xl p-4 shadow-sm border border-gray-100 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
                   <div>
-                    <h3 className="font-semibold text-gray-900">{subName}</h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-semibold text-gray-900">{subName}</h3>
+                      {!isWater && (
+                        <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${typeMeta.badgeClass}`}>
+                          <span>{typeMeta.icon}</span> {typeMeta.label}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-gray-500 uppercase tracking-wider font-semibold mt-1">Status: {schedule.status.replace(/_/g, ' ')}</p>
                   </div>
                   {items.length > 0 && (

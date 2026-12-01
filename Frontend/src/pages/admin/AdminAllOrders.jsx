@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 import api from '../../api/axios';
 import useAuthStore from '../../store/authStore';
 import { Package, Search, X } from 'lucide-react';
+import { getDeliveryTypeMeta } from '../../utils/deliveryType';
 
 export default function AdminAllOrders() {
   const { user: currentUser } = useAuthStore();
@@ -395,7 +396,7 @@ export default function AdminAllOrders() {
                       </td>
                       <td className="p-4 cursor-pointer" onClick={() => toggleRow(rowId)}>
                         <span className="bg-gray-100 px-2.5 py-1 rounded-full text-xs border border-gray-300 font-medium text-gray-700">
-                          {u.totalItems?.length || 0} items
+                          {(u.totalItems || []).filter(i => parseFloat(i.totalQty || 0) > 0 || parseFloat(i.packageQty || 0) > 0 || parseFloat(i.retailQty || 0) > 0 || parseFloat(i.packedQty || 0) > 0).length} items
                         </span>
                       </td>
                       <td className="p-4 text-right">
@@ -424,6 +425,14 @@ export default function AdminAllOrders() {
                                     #{u.order_number}
                                   </span>
                                 )}
+                                {u.hasPackage && (() => {
+                                  const tMeta = getDeliveryTypeMeta(u);
+                                  return (
+                                    <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold inline-flex items-center gap-1 ${tMeta.badgeClass}`}>
+                                      <span>{tMeta.icon}</span> {tMeta.label}
+                                    </span>
+                                  );
+                                })()}
                                 {u.description && (
                                   <span className="text-sm font-medium text-gray-700">
                                     — {u.description}
@@ -461,7 +470,15 @@ export default function AdminAllOrders() {
                                               Pending
                                             </span>
                                           )}
-                                          {addrGrp.is_returned_serving && (
+                                          {(addrGrp.delivery_type || addrGrp.is_missing_delivery || addrGrp.is_returned_serving) && (() => {
+                                            const tMeta = getDeliveryTypeMeta(addrGrp);
+                                            return (
+                                              <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold inline-flex items-center gap-1 ${tMeta.badgeClass}`}>
+                                                <span>{tMeta.icon}</span> {tMeta.label}
+                                              </span>
+                                            );
+                                          })()}
+                                          {addrGrp.is_returned_serving && !addrGrp.delivery_type && (
                                             <span className="bg-red-500/20 text-red-500 text-[10px] px-2 py-0.5 rounded-full border border-red-500/30">
                                               Returned Serving
                                             </span>
@@ -479,7 +496,7 @@ export default function AdminAllOrders() {
                                       </div>
                                     </div>
 
-                                    {addrGrp.items.length > 0 && (
+                                    {addrGrp.items.filter(item => parseFloat(item.totalQty || 0) > 0 || parseFloat(item.packageQty || 0) > 0 || parseFloat(item.retailQty || 0) > 0 || parseFloat(item.packedQty || 0) > 0).length > 0 && (
                                       <div className="overflow-x-auto rounded border border-gray-300/50">
                                         <table className="w-full text-sm text-left min-w-[500px]">
                                           <thead className="bg-white/50 text-gray-600 text-xs">
@@ -491,7 +508,7 @@ export default function AdminAllOrders() {
                                             </tr>
                                           </thead>
                                           <tbody className="divide-y divide-gray-700/50">
-                                            {addrGrp.items.map((item, i) => (
+                                            {addrGrp.items.filter(item => parseFloat(item.totalQty || 0) > 0 || parseFloat(item.packageQty || 0) > 0 || parseFloat(item.retailQty || 0) > 0 || parseFloat(item.packedQty || 0) > 0).map((item, i) => (
                                               <tr key={i} className="hover:bg-gray-50 text-gray-700">
                                                 <td className="p-2 pl-4 font-medium">
                                                   {item.name} {item.hindi_name ? <span className="text-gray-500 font-normal text-xs">({item.hindi_name})</span> : ""}
@@ -535,7 +552,7 @@ export default function AdminAllOrders() {
                             {/* Overall Total Breakdown */}
                             <div className="mt-8 border-t border-gray-300 pt-6">
                               <h4 className="text-sm font-bold text-gray-600 mb-3 uppercase tracking-wider">Overall Total for User</h4>
-                              {u.totalItems.length > 0 ? (
+                              {u.totalItems.filter(item => parseFloat(item.totalQty || 0) > 0).length > 0 ? (
                                 <div className="overflow-x-auto rounded-lg border border-gray-300/50">
                                   <table className="w-full text-sm text-left opacity-75 min-w-[300px]">
                                     <thead className="bg-white text-gray-500">
@@ -545,7 +562,7 @@ export default function AdminAllOrders() {
                                       </tr>
                                     </thead>
                                     <tbody className="divide-y divide-gray-800">
-                                      {u.totalItems.map((item, idx) => (
+                                      {u.totalItems.filter(item => parseFloat(item.totalQty || 0) > 0).map((item, idx) => (
                                         <tr key={idx} className="hover:bg-white text-gray-600">
                                           <td className="p-2 pl-4 font-medium">{item.name}</td>
                                           <td className="p-2 pr-4 text-right font-medium">

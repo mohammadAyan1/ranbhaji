@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 import api from '../../../api/axios';
 import useAuthStore from '../../../store/authStore';
 import { Search, X, Clock, Edit2 } from 'lucide-react';
+import { getDeliveryTypeMeta } from '../../../utils/deliveryType';
 
 export default function ReadyForDeliver() {
   const { user: currentUser } = useAuthStore();
@@ -346,6 +347,14 @@ export default function ReadyForDeliver() {
                               {u.order_type}
                             </span>
                           )}
+                          {u.hasPackage && (() => {
+                            const tMeta = getDeliveryTypeMeta(u);
+                            return (
+                              <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold inline-flex items-center gap-1 ${tMeta.badgeClass}`}>
+                                <span>{tMeta.icon}</span> {tMeta.label}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <div className="text-xs text-gray-500 mt-0.5">{u.user.phone}</div>
                       </td>
@@ -461,7 +470,7 @@ export default function ReadyForDeliver() {
                                             </tr>
                                           </thead>
                                           <tbody className="divide-y divide-gray-50">
-                                            {addrGrp.items.map((item, i) => {
+                                            {addrGrp.items.filter(item => parseFloat(item.totalQty || 0) > 0 || parseFloat(item.packageQty || 0) > 0 || parseFloat(item.retailQty || 0) > 0 || parseFloat(item.packedQty || 0) > 0).map((item, i) => {
                                               const itemKey = `${orderKey}-${idx}-${item.id}`;
                                               const isChecked = Boolean(checkedItems[itemKey]);
                                               return (

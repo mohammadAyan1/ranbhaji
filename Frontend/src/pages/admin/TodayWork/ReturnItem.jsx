@@ -13,6 +13,7 @@ export default function ReturnItem() {
   const [isRescheduled, setIsRescheduled] = useState(true);
   const [rescheduleDate, setRescheduleDate] = useState("");
   const [isWaste, setIsWaste] = useState(false);
+  const [wasteQty, setWasteQty] = useState("");
   const [addToStock, setAddToStock] = useState(true);
 
   const toggleRow = (id) => {
@@ -113,13 +114,22 @@ export default function ReturnItem() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [selectedPhoto]);
 
-  const handleReview = async (id, status) => {
+  const handleReview = async (itemOrId, status) => {
+    const id = typeof itemOrId === "object" ? itemOrId.id : itemOrId;
+    const item = typeof itemOrId === "object" ? itemOrId : null;
     if (status === 'rejected') {
-      submitReview(id, 'rejected', false, "", false, false);
+      submitReview(id, 'rejected', false, "", false, false, 0);
       return;
     }
+    const maxReturnQty = parseFloat(item?.return_qty || item?.qty_gm || 0);
     // If approved, open modal
-    setReviewModalData({ id, status });
+    setReviewModalData({
+      id,
+      status,
+      productName: item?.Product?.name || "Product",
+      unit: item?.Product?.unit || "gm",
+      returnQty: maxReturnQty
+    });
     setIsRescheduled(true);
     const tmrw = new Date();
     tmrw.setDate(tmrw.getDate() + 1);
@@ -128,19 +138,24 @@ export default function ReturnItem() {
     }
     setRescheduleDate(tmrw.toISOString().split('T')[0]);
     setIsWaste(false);
+    setWasteQty(maxReturnQty > 0 ? String(maxReturnQty) : "0");
     setAddToStock(true);
   };
 
-  const submitReview = async (id, status, rescheduled, reschedDate, waste, stock) => {
+  const submitReview = async (id, status, rescheduled, reschedDate, waste, stock, customWasteQty = null) => {
     setMsg("");
     try {
-      await api.patch(`/return-item/${id}/review`, { 
-        status, 
+      const payload = {
+        status,
         is_rescheduled: rescheduled,
         reschedule_date: reschedDate,
         is_waste: waste,
         add_to_stock: stock
-      });
+      };
+      if (customWasteQty !== null && customWasteQty !== undefined && customWasteQty !== "") {
+        payload.waste_qty = parseFloat(customWasteQty);
+      }
+      await api.patch(`/return-item/${id}/review`, payload);
       setMsg(`✅ Return request ${status} successfully.`);
       setReviewModalData(null);
       fetchReturns();
@@ -401,13 +416,13 @@ export default function ReturnItem() {
                                           {r.return_status === "requested" ? (
                                             <div className="flex justify-end gap-2">
                                               <button
-                                                onClick={() => handleReview(r.id, "approved")}
+                                                onClick={() => handleReview(r, "approved")}
                                                 className="bg-green-50 text-green-700 hover:bg-green-100 hover:text-green-800 text-xs font-bold py-1.5 px-3 rounded-lg border border-green-200 transition-all"
                                               >
                                                 Approve
                                               </button>
                                               <button
-                                                onClick={() => handleReview(r.id, "rejected")}
+                                                onClick={() => handleReview(r, "rejected")}
                                                 className="bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800 text-xs font-bold py-1.5 px-3 rounded-lg border border-red-200 transition-all"
                                               >
                                                 Reject
@@ -436,87 +451,220 @@ export default function ReturnItem() {
       )}
 
       {/* Review Modal */}
-      {reviewModalData && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-xl border border-gray-200">
-            <h3 className="font-bold text-xl text-gray-900 mb-2">Accept Return</h3>
-            <p className="text-sm text-gray-500 mb-6">Please configure how this return should be handled.</p>
+      {reviewModalData && (() => {
+        const totalRetQty = parseFloat(reviewModalData.returnQty || 0);
+        const unitLabel = reviewModalData.unit || "gm";
+        const parsedWaste = isWaste ? Math.min(totalRetQty, Math.max(0, parseFloat(wasteQty || 0))) : 0;
+        const goodStockQty = Math.max(0, totalRetQty - parsedWaste);
+        const isInvalidWaste = isWaste && (wasteQty === "" || isNaN(parseFloat(wasteQty)) || parseFloat(wasteQty) < 0 || parseFloat(wasteQty) > totalRetQty);
 
-            <div className="space-y-4">
-              <div className="flex gap-2 mb-4">
-                <button 
-                  className={`flex-1 py-2 rounded-lg text-sm font-bold border transition-colors ${isRescheduled ? 'bg-fresh-50 border-fresh-500 text-fresh-700' : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'}`}
-                  onClick={() => setIsRescheduled(true)}
-                >
-                  Reschedule Delivery
-                </button>
-                <button 
-                  className={`flex-1 py-2 rounded-lg text-sm font-bold border transition-colors ${!isRescheduled ? 'bg-red-50 border-red-500 text-red-700' : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'}`}
-                  onClick={() => setIsRescheduled(false)}
-                >
-                  Cancel Delivery
-                </button>
-              </div>
+        return (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-xl border border-gray-200">
+              <h3 className="font-bold text-xl text-gray-900 mb-1">Accept Return</h3>
+              <p className="text-sm text-gray-500 mb-4">Please configure how this return should be handled.</p>
 
-              {isRescheduled ? (
-                <div className="space-y-4 animate-fade-in">
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-800 mb-1">Select Reschedule Date</label>
-                    <input 
-                      type="date" 
-                      className="w-full border border-gray-300 rounded-xl p-2.5 text-sm focus:border-fresh-500 focus:ring-1 focus:ring-fresh-500"
-                      value={rescheduleDate}
-                      onChange={(e) => setRescheduleDate(e.target.value)}
-                    />
-                  </div>
-                  <label className="flex items-start gap-3 p-3 border border-gray-200 rounded-xl cursor-pointer hover:bg-gray-50 transition-colors">
-                    <input
-                      type="checkbox"
-                      checked={isWaste}
-                      onChange={(e) => setIsWaste(e.target.checked)}
-                      className="mt-1 w-4 h-4 text-red-600 rounded focus:ring-red-500 border-gray-300"
-                    />
-                    <div>
-                      <span className="block font-semibold text-gray-800 text-sm">Is this returned product considered WASTE?</span>
-                      <span className="block text-xs text-gray-500 mt-1">If checked, it will NOT be added to stock and will appear in purchase demand.</span>
-                    </div>
-                  </label>
-                </div>
-              ) : (
-                <div className="space-y-4 animate-fade-in">
-                  <label className="flex items-start gap-3 p-3 border border-gray-200 rounded-xl cursor-pointer hover:bg-gray-50 transition-colors">
-                    <input
-                      type="checkbox"
-                      checked={addToStock}
-                      onChange={(e) => setAddToStock(e.target.checked)}
-                      className="mt-1 w-4 h-4 text-fresh-600 rounded focus:ring-fresh-500 border-gray-300"
-                    />
-                    <div>
-                      <span className="block font-semibold text-gray-800 text-sm">Add item back to stock?</span>
-                      <span className="block text-xs text-gray-500 mt-1">If unchecked, it will be marked as Waste.</span>
-                    </div>
-                  </label>
+              {totalRetQty > 0 && (
+                <div className="mb-4 px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl flex items-center justify-between text-xs">
+                  <span className="font-semibold text-gray-700">{reviewModalData.productName}</span>
+                  <span className="font-bold text-red-600 bg-red-50 border border-red-200 px-2 py-0.5 rounded-md">
+                    Returned Qty: {totalRetQty} {unitLabel}
+                  </span>
                 </div>
               )}
-            </div>
 
-            <div className="flex justify-end gap-3 mt-8 pt-4 border-t border-gray-100">
-              <button
-                onClick={() => setReviewModalData(null)}
-                className="px-4 py-2 text-sm font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => submitReview(reviewModalData.id, reviewModalData.status, isRescheduled, rescheduleDate, isWaste, addToStock)}
-                className="px-4 py-2 text-sm font-semibold text-white bg-fresh-600 hover:bg-fresh-700 rounded-lg shadow-sm transition-all active:scale-95"
-              >
-                Confirm & Accept
-              </button>
+              <div className="space-y-4">
+                <div className="flex gap-2 mb-4">
+                  <button
+                    type="button"
+                    className={`flex-1 py-2 rounded-lg text-sm font-bold border transition-colors ${isRescheduled ? 'bg-fresh-50 border-fresh-500 text-fresh-700' : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'}`}
+                    onClick={() => setIsRescheduled(true)}
+                  >
+                    Reschedule Delivery
+                  </button>
+                  <button
+                    type="button"
+                    className={`flex-1 py-2 rounded-lg text-sm font-bold border transition-colors ${!isRescheduled ? 'bg-red-50 border-red-500 text-red-700' : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'}`}
+                    onClick={() => setIsRescheduled(false)}
+                  >
+                    Cancel Delivery
+                  </button>
+                </div>
+
+                {isRescheduled ? (
+                  <div className="space-y-4 animate-fade-in">
+                    <div>
+                      <label className="block text-sm font-semibold text-gray-800 mb-1">Select Reschedule Date</label>
+                      <input
+                        type="date"
+                        className="w-full border border-gray-300 rounded-xl p-2.5 text-sm focus:border-fresh-500 focus:ring-1 focus:ring-fresh-500"
+                        value={rescheduleDate}
+                        onChange={(e) => setRescheduleDate(e.target.value)}
+                      />
+                    </div>
+                    <div className="border border-gray-200 rounded-xl p-3 space-y-3 hover:bg-gray-50/50 transition-colors">
+                      <label className="flex items-start gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isWaste}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setIsWaste(checked);
+                            if (checked && (wasteQty === "" || parseFloat(wasteQty) === 0)) {
+                              setWasteQty(String(totalRetQty));
+                            }
+                          }}
+                          className="mt-1 w-4 h-4 text-red-600 rounded focus:ring-red-500 border-gray-300"
+                        />
+                        <div>
+                          <span className="block font-semibold text-gray-800 text-sm">Is this returned product considered WASTE?</span>
+                          <span className="block text-xs text-gray-500 mt-1">If checked, enter waste quantity below. Only waste qty is excluded from stock; remaining good qty is restored to stock.</span>
+                        </div>
+                      </label>
+
+                      {isWaste && (
+                        <div className="pt-2 border-t border-gray-200 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-bold text-gray-700">
+                              Waste Quantity ({unitLabel}) <span className="text-gray-400 font-normal">(Max: {totalRetQty})</span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setWasteQty(String(totalRetQty))}
+                              className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                            >
+                              Full Qty ({totalRetQty}{unitLabel})
+                            </button>
+                          </div>
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            max={totalRetQty}
+                            value={wasteQty}
+                            onChange={(e) => setWasteQty(e.target.value)}
+                            placeholder={`Enter waste qty (0 - ${totalRetQty})`}
+                            className={`w-full border rounded-xl p-2 text-sm font-semibold focus:outline-none focus:ring-1 ${isInvalidWaste ? 'border-red-500 focus:ring-red-500 bg-red-50/30' : 'border-gray-300 focus:border-fresh-500 focus:ring-fresh-500 bg-white'}`}
+                          />
+                          {isInvalidWaste ? (
+                            <p className="text-[11px] text-red-600 font-medium">
+                              Please enter a valid waste quantity between 0 and {totalRetQty} {unitLabel}.
+                            </p>
+                          ) : (
+                            <div className="flex items-center justify-between text-[11px] bg-white border border-gray-200 rounded-lg px-2.5 py-1.5">
+                              <span className="text-red-700 font-semibold">🗑️ Waste: {parsedWaste} {unitLabel}</span>
+                              <span className="text-emerald-700 font-semibold">📦 Back to Stock: {goodStockQty} {unitLabel}</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3 animate-fade-in">
+                    <label className="flex items-start gap-3 p-3 border border-gray-200 rounded-xl cursor-pointer hover:bg-gray-50 transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={addToStock}
+                        onChange={(e) => setAddToStock(e.target.checked)}
+                        className="mt-1 w-4 h-4 text-fresh-600 rounded focus:ring-fresh-500 border-gray-300"
+                      />
+                      <div>
+                        <span className="block font-semibold text-gray-800 text-sm">Add item back to stock?</span>
+                        <span className="block text-xs text-gray-500 mt-1">If unchecked, the whole returned quantity will be marked as Waste.</span>
+                      </div>
+                    </label>
+
+                    {addToStock && (
+                      <div className="border border-gray-200 rounded-xl p-3 space-y-3 hover:bg-gray-50/50 transition-colors">
+                        <label className="flex items-start gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={isWaste}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setIsWaste(checked);
+                              if (checked && (wasteQty === "" || parseFloat(wasteQty) === 0)) {
+                                setWasteQty(String(totalRetQty));
+                              }
+                            }}
+                            className="mt-1 w-4 h-4 text-red-600 rounded focus:ring-red-500 border-gray-300"
+                          />
+                          <div>
+                            <span className="block font-semibold text-gray-800 text-sm">Any quantity considered WASTE?</span>
+                            <span className="block text-xs text-gray-500 mt-1">Check if part of the returned quantity is spoiled/bad.</span>
+                          </div>
+                        </label>
+
+                        {isWaste && (
+                          <div className="pt-2 border-t border-gray-200 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-xs font-bold text-gray-700">
+                                Waste Quantity ({unitLabel}) <span className="text-gray-400 font-normal">(Max: {totalRetQty})</span>
+                              </label>
+                            </div>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              max={totalRetQty}
+                              value={wasteQty}
+                              onChange={(e) => setWasteQty(e.target.value)}
+                              placeholder={`Enter waste qty (0 - ${totalRetQty})`}
+                              className={`w-full border rounded-xl p-2 text-sm font-semibold focus:outline-none focus:ring-1 ${isInvalidWaste ? 'border-red-500 focus:ring-red-500 bg-red-50/30' : 'border-gray-300 focus:border-fresh-500 focus:ring-fresh-500 bg-white'}`}
+                            />
+                            {isInvalidWaste ? (
+                              <p className="text-[11px] text-red-600 font-medium">
+                                Please enter a valid waste quantity between 0 and {totalRetQty} {unitLabel}.
+                              </p>
+                            ) : (
+                              <div className="flex items-center justify-between text-[11px] bg-white border border-gray-200 rounded-lg px-2.5 py-1.5">
+                                <span className="text-red-700 font-semibold">🗑️ Waste: {parsedWaste} {unitLabel}</span>
+                                <span className="text-emerald-700 font-semibold">📦 Back to Stock: {goodStockQty} {unitLabel}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-3 mt-8 pt-4 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => setReviewModalData(null)}
+                  className="px-4 py-2 text-sm font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={(isRescheduled && isInvalidWaste) || (!isRescheduled && addToStock && isInvalidWaste)}
+                  onClick={() => {
+                    const effectiveWasteQty = isRescheduled
+                      ? (isWaste ? parsedWaste : 0)
+                      : (!addToStock ? totalRetQty : (isWaste ? parsedWaste : 0));
+                    submitReview(
+                      reviewModalData.id,
+                      reviewModalData.status,
+                      isRescheduled,
+                      rescheduleDate,
+                      effectiveWasteQty > 0,
+                      addToStock,
+                      effectiveWasteQty
+                    );
+                  }}
+                  className="px-4 py-2 text-sm font-semibold text-white bg-fresh-600 hover:bg-fresh-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-sm transition-all active:scale-95"
+                >
+                  Confirm & Accept
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

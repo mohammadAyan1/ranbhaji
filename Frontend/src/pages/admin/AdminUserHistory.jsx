@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import api from "../../api/axios";
+import { getDeliveryTypeMeta } from "../../utils/deliveryType";
 import AdjustWalletModal from "./AdjustWalletModal";
 
 export default function AdminUserHistory() {
@@ -379,7 +380,10 @@ export default function AdminUserHistory() {
     const margin = parseFloat(pkg.margin_percent || pkg.seasonal_config?.margin_percent || 0);
     const budget = parseFloat(pkg.seasonal_config?.per_service_budget || 0);
     const perServiceWithMargin = parseFloat(pkg.per_service_price || pkg.seasonal_config?.per_service_price || (budget * (1 + margin / 100)) || 0);
-    const amount = perServiceWithMargin > 0 ? perServiceWithMargin : (parseFloat(pkg.package_price || 0) / (pkg.services_per_month || 1));
+    const fallbackAmount = perServiceWithMargin > 0 ? perServiceWithMargin : (parseFloat(pkg.package_price || 0) / (pkg.services_per_month || 1));
+    const amount = (serving.payable_amount !== undefined && serving.payable_amount !== null)
+      ? parseFloat(serving.payable_amount)
+      : fallbackAmount;
     const formattedAmount = amount.toFixed(2);
     const dateFormatted = serving.scheduled_date || (serving.actual_delivery_date ? serving.actual_delivery_date.split('T')[0] : 'N/A');
 
@@ -1996,24 +2000,37 @@ export default function AdminUserHistory() {
                                 const sMargin = parseFloat(pkg.margin_percent || pkg.seasonal_config?.margin_percent || 0);
                                 const sBudget = parseFloat(pkg.seasonal_config?.per_service_budget || 0);
                                 const sPerServiceWithMargin = parseFloat(pkg.per_service_price || pkg.seasonal_config?.per_service_price || (sBudget * (1 + sMargin / 100)) || 0);
+                                const sPayableAmount = (serving.payable_amount !== undefined && serving.payable_amount !== null)
+                                  ? parseFloat(serving.payable_amount)
+                                  : sPerServiceWithMargin;
+                                const typeMeta = getDeliveryTypeMeta(serving);
 
                                 return (
                                   <div
                                     key={serving.id || sIdx}
-                                    className={`p-3 rounded-xl border transition-all space-y-2 ${
-                                      serving.is_missing_delivery
-                                        ? 'border-amber-300 bg-amber-50/50 hover:bg-amber-50/70 shadow-2xs'
-                                        : 'border-gray-200 bg-gray-50/70 hover:bg-white hover:border-gray-300'
-                                    }`}
+                                    className={`p-3 rounded-xl border transition-all space-y-2 ${typeMeta.cardClass}`}
                                   >
                                     <div className="flex items-center justify-between flex-wrap gap-2">
                                       <div className="flex items-center gap-2 flex-wrap">
                                         <span className="text-xs font-bold text-gray-800 bg-gray-200/80 px-2 py-0.5 rounded">
                                           Serving #{sIdx + 1}
                                         </span>
-                                        {serving.is_missing_delivery && (
-                                          <span className="text-xs font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded-full flex items-center gap-1 shadow-2xs">
-                                            <span>⚠️</span> Missing Order Delivery
+                                        <span className={`text-[11px] font-bold border px-2.5 py-0.5 rounded-full flex items-center gap-1 shadow-2xs ${typeMeta.badgeClass}`}>
+                                          <span>{typeMeta.icon}</span> {typeMeta.label}
+                                        </span>
+                                        {typeMeta.type === 'regular' && serving.has_missing_items && (
+                                          <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                                            + 📦 Missing Item
+                                          </span>
+                                        )}
+                                        {typeMeta.type === 'regular' && serving.has_returned_items && (
+                                          <span className="text-[10px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
+                                            + ↩️ Return Item
+                                          </span>
+                                        )}
+                                        {serving.is_partial_delivery && (
+                                          <span className="text-[10px] font-semibold text-orange-800 bg-orange-50 border border-orange-200 px-2 py-0.5 rounded-full">
+                                            Partial ({serving.delivered_items_count}/{serving.total_items_count} items)
                                           </span>
                                         )}
                                         <span className="text-xs font-medium text-gray-700">
@@ -2040,9 +2057,9 @@ export default function AdminUserHistory() {
                                         )}
 
                                         {/* Wallet Deduct button */}
-                                        {serving.is_missing_delivery ? (
+                                        {sPayableAmount <= 0 && (serving.is_missing_delivery || serving.is_returned_serving) ? (
                                           <span className="text-[11px] font-bold text-amber-800 bg-amber-100/60 border border-amber-200 px-2.5 py-0.5 rounded-md flex items-center gap-1" title="Already accounted for in original delivery; no separate deduction.">
-                                            <span>🆓</span> Pre-paid (Missed Item)
+                                            <span>🆓</span> Pre-paid ({typeMeta.label})
                                           </span>
                                         ) : serving.is_debited ? (
                                           <button
@@ -2050,10 +2067,10 @@ export default function AdminUserHistory() {
                                             disabled={deductingServingId === serving.id}
                                             onClick={() => handleDeductServingWallet(serving, pkg, sIdx)}
                                             className="text-[11px] font-bold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 px-2.5 py-0.5 rounded-md flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
-                                            title={`Debited: ₹${parseFloat(serving.debited_amount || sPerServiceWithMargin).toFixed(2)} on serving date (${serving.scheduled_date}). Click to re-deduct.`}
+                                            title={`Debited: ₹${parseFloat(serving.debited_amount || sPayableAmount).toFixed(2)} on serving date (${serving.scheduled_date}). Click to re-deduct.`}
                                           >
                                             <span>✅</span>
-                                            {deductingServingId === serving.id ? "Deducting..." : `Debited (₹${parseFloat(serving.debited_amount || sPerServiceWithMargin).toFixed(2)})`}
+                                            {deductingServingId === serving.id ? "Deducting..." : `Debited (₹${parseFloat(serving.debited_amount || sPayableAmount).toFixed(2)})`}
                                           </button>
                                         ) : (
                                           <button
@@ -2061,10 +2078,10 @@ export default function AdminUserHistory() {
                                             disabled={deductingServingId === serving.id}
                                             onClick={() => handleDeductServingWallet(serving, pkg, sIdx)}
                                             className="text-[11px] font-bold text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-300 px-2.5 py-0.5 rounded-md flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
-                                            title={`Serving date (${serving.scheduled_date}) par user ke wallet se ₹${sPerServiceWithMargin.toFixed(2)} deduct karein`}
+                                            title={`Serving date (${serving.scheduled_date}) par user ke wallet se ₹${sPayableAmount.toFixed(2)} deduct karein`}
                                           >
                                             <span>💳</span>
-                                            {deductingServingId === serving.id ? "Deducting..." : `Wallet Deduct (₹${sPerServiceWithMargin.toFixed(2)})`}
+                                            {deductingServingId === serving.id ? "Deducting..." : `Wallet Deduct (₹${sPayableAmount.toFixed(2)})`}
                                           </button>
                                         )}
                                       </div>

@@ -1,8 +1,9 @@
-import { User, Subscription, SubscriptionItem, Package, RetailOrder, RetailOrderItem, Product, WaterSubscription, DeliverySchedule, DeliveryItem, ScheduleSeasonalSelection, Batch, Address, WalletTransaction, UserWaterDiscount, PackageFixedItem, PackageSeasonalPool, PackageSeasonalConfig, MissedProductLog } from "../models/index.js";
+import { User, Subscription, SubscriptionItem, Package, RetailOrder, RetailOrderItem, Product, WaterSubscription, DeliverySchedule, DeliveryItem, ScheduleSeasonalSelection, Batch, Address, WalletTransaction, UserWaterDiscount, PackageFixedItem, PackageSeasonalPool, PackageSeasonalConfig, MissedProductLog, ReturnedProductLog } from "../models/index.js";
 import { Op } from "sequelize";
 import bcrypt from "bcryptjs";
 import { invalidateBatchDemandCache } from "./batch.controller.js";
 import { syncBatchDemand } from "./workerTask.controller.js";
+import { getDeliveryTypeInfo, calculateSubscriptionPayableAmount } from "../utils/deliveryType.js";
 
 // GET /api/admin/user-analytics/users
 export const getAllUsers = async (req, res) => {
@@ -574,36 +575,48 @@ export const getUserAnalytics = async (req, res) => {
             }
         });
 
-        // 3.5. Fetch debit wallet transactions linked to delivery schedules
-        const debitedTxns = await WalletTransaction.findAll({
+        // 3.5. Fetch debit and adjustment credit wallet transactions linked to delivery schedules
+        const scheduleTxns = await WalletTransaction.findAll({
             where: {
                 user_id: userId,
-                type: 'debit',
                 reference_id: { [Op.ne]: null }
             }
         });
         const debitedMap = {};
-        debitedTxns.forEach(t => {
+        scheduleTxns.forEach(t => {
             const refKey = String(t.reference_id);
+            const amt = parseFloat(t.amount || 0);
             if (!debitedMap[refKey]) {
                 debitedMap[refKey] = {
-                    amount: parseFloat(t.amount || 0),
+                    amount: t.type === 'debit' ? amt : -amt,
                     created_at: t.created_at,
                     txn_id: t.id,
-                    count: 1
+                    count: t.type === 'debit' ? 1 : 0
                 };
             } else {
-                debitedMap[refKey].amount += parseFloat(t.amount || 0);
-                debitedMap[refKey].count += 1;
+                debitedMap[refKey].amount += (t.type === 'debit' ? amt : -amt);
+                if (t.type === 'debit') debitedMap[refKey].count += 1;
+            }
+        });
+        Object.keys(debitedMap).forEach(k => {
+            debitedMap[k].amount = Math.max(0, Math.round(debitedMap[k].amount * 100) / 100);
+            if (debitedMap[k].count === 0) {
+                delete debitedMap[k];
             }
         });
 
         // To get accurate "Package Quantity" ever ordered by this user, we must check DeliveryItems and ScheduleSeasonalSelections
         // attached to this user's DeliverySchedules.
-        const userMissedLogs = await MissedProductLog.findAll({
-            where: { user_id: userId },
-            include: [{ model: Product, attributes: ['id', 'name', 'hindi_name', 'unit'] }]
-        });
+        const [userMissedLogs, userReturnedLogs] = await Promise.all([
+            MissedProductLog.findAll({
+                where: { user_id: userId },
+                include: [{ model: Product, attributes: ['id', 'name', 'hindi_name', 'unit'] }]
+            }),
+            ReturnedProductLog.findAll({
+                where: { user_id: userId },
+                include: [{ model: Product, attributes: ['id', 'name', 'hindi_name', 'unit'] }]
+            })
+        ]);
 
         const deliverySchedules = await DeliverySchedule.findAll({
             where: {
@@ -625,11 +638,18 @@ export const getUserAnalytics = async (req, res) => {
         });
 
         deliverySchedules.forEach(schedule => {
-            const matchingMissedLog = userMissedLogs.find(l => 
-                l.next_schedule_date === schedule.scheduled_date || 
-                l.source_id === schedule.id
-            );
-            const isMissingDelivery = Boolean(schedule.is_missing_delivery) || !!matchingMissedLog;
+            const matchingMissedLogs = userMissedLogs.filter(l => l.next_schedule_date === schedule.scheduled_date);
+            const matchingReturnedLogs = userReturnedLogs.filter(l => l.next_schedule_date === schedule.scheduled_date);
+            const nonZeroSchedItems = (schedule.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
+            const onlyMissed = nonZeroSchedItems.length > 0 && matchingMissedLogs.length > 0 &&
+                nonZeroSchedItems.every(di => matchingMissedLogs.some(ml => ml.product_id === di.product_id));
+
+            const typeInfo = getDeliveryTypeInfo(schedule, {
+                matchingMissedLogs,
+                matchingReturnedLogs,
+                onlyMissedItemsInSchedule: onlyMissed
+            });
+            const isMissingDelivery = typeInfo.is_missing_delivery;
 
             if (schedule.DeliveryItems && schedule.DeliveryItems.length > 0) {
                 schedule.DeliveryItems.forEach(item => {
@@ -734,6 +754,36 @@ export const getUserAnalytics = async (req, res) => {
                         packageStats[pkgId].servings = [];
                     }
                     const debitedInfo = debitedMap[String(schedule.id)];
+
+                    // Compute effective payable amount (handles partial deliveries / prepaid missing & return deliveries)
+                    let alreadyPaidOnSource = 0;
+                    if (isMissingDelivery && matchingMissedLogs.length > 0) {
+                        const sourceIds = [...new Set(matchingMissedLogs.map(l => l.source_id).filter(Boolean))];
+                        sourceIds.forEach(sid => {
+                            if (debitedMap[String(sid)]) alreadyPaidOnSource += debitedMap[String(sid)].amount;
+                        });
+                    }
+                    let alreadyPaidOnReturnOriginal = false;
+                    if (typeInfo.is_returned_serving && matchingReturnedLogs.length > 0) {
+                        const retDates = [...new Set(matchingReturnedLogs.map(l => l.returned_date).filter(Boolean))];
+                        alreadyPaidOnReturnOriginal = deliverySchedules.some(ds =>
+                            ds.subscription_id === schedule.subscription_id &&
+                            retDates.includes(ds.scheduled_date) &&
+                            Boolean(debitedMap[String(ds.id)])
+                        );
+                    }
+
+                    const pkgMargin = parseFloat(packageStats[pkgId]?.margin_percent || 0);
+                    const pkgPerService = parseFloat(packageStats[pkgId]?.per_service_price || 0);
+                    const payableInfo = calculateSubscriptionPayableAmount({
+                        deliveryType: typeInfo.delivery_type,
+                        perServiceAmount: pkgPerService,
+                        marginPercent: pkgMargin,
+                        deliveryItems: schedule.DeliveryItems || [],
+                        alreadyPaidOnSource,
+                        alreadyPaidOnReturnOriginal
+                    });
+
                     packageStats[pkgId].servings.push({
                         id: schedule.id,
                         subscription_id: schedule.subscription_id,
@@ -743,9 +793,24 @@ export const getUserAnalytics = async (req, res) => {
                         status: schedule.status,
                         is_locked: isMissingDelivery ? true : schedule.is_locked,
                         is_missing_delivery: isMissingDelivery,
-                        is_returned_serving: Boolean(schedule.is_returned_serving),
-                        delivery_type: isMissingDelivery ? 'missing_delivery' : (schedule.is_returned_serving ? 'returned_serving' : 'regular'),
+                        is_returned_serving: typeInfo.is_returned_serving,
+                        has_missing_items: typeInfo.has_missing_items,
+                        has_returned_items: typeInfo.has_returned_items,
+                        delivery_type: typeInfo.delivery_type,
+                        delivery_type_label: typeInfo.delivery_type_label,
+                        payable_amount: payableInfo.payableAmount,
+                        per_service_amount: payableInfo.perServiceAmount,
+                        is_partial_delivery: payableInfo.isPartialDelivery,
+                        delivered_items_count: payableInfo.deliveredItemsCount,
+                        total_items_count: payableInfo.totalNonZeroItems,
                         missed_items_details: isMissingDelivery ? (schedule.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0).map(di => ({
+                            product_id: di.product_id,
+                            name: di.Product?.name || 'Item',
+                            hindi_name: di.Product?.hindi_name,
+                            qty_gm: parseFloat(di.qty_gm || 0),
+                            unit: di.Product?.unit || 'gm'
+                        })) : [],
+                        returned_items_details: typeInfo.is_returned_serving ? (schedule.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0).map(di => ({
                             product_id: di.product_id,
                             name: di.Product?.name || 'Item',
                             hindi_name: di.Product?.hindi_name,
@@ -777,8 +842,9 @@ export const getUserAnalytics = async (req, res) => {
                         status: schedule.status,
                         is_locked: isMissingDelivery ? true : schedule.is_locked,
                         is_missing_delivery: isMissingDelivery,
-                        is_returned_serving: Boolean(schedule.is_returned_serving),
-                        delivery_type: isMissingDelivery ? 'missing_delivery' : (schedule.is_returned_serving ? 'returned_serving' : 'regular'),
+                        is_returned_serving: typeInfo.is_returned_serving,
+                        delivery_type: typeInfo.delivery_type,
+                        delivery_type_label: typeInfo.delivery_type_label,
                         delivery_time_slot: schedule.delivery_time_slot,
                         is_debited: !!debitedInfo,
                         debited_amount: debitedInfo ? debitedInfo.amount : null,

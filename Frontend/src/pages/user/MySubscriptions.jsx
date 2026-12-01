@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import api from "../../api/axios";
+import { getDeliveryTypeMeta } from "../../utils/deliveryType";
 
 export default function MySubscriptions() {
   const navigate = useNavigate();
@@ -1144,12 +1145,28 @@ export default function MySubscriptions() {
                       const hasSelections = schedule.selections.length > 0;
                       const dateObj = new Date(schedule.scheduled_date);
                       const formattedDate = dateObj.toLocaleDateString("en-IN", { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+                      const typeMeta = getDeliveryTypeMeta(schedule);
 
                       return (
-                        <div key={schedule.id} className="border border-gray-200 rounded-xl p-4 bg-gray-50/20 space-y-3">
-                          <div className="flex items-start justify-between">
+                        <div key={schedule.id} className={`border rounded-xl p-4 space-y-3 ${typeMeta.type === 'regular' ? 'border-gray-200 bg-gray-50/20' : typeMeta.cardClass}`}>
+                          <div className="flex items-start justify-between gap-2">
                             <div>
-                              <p className="font-semibold text-gray-900 text-sm">{formattedDate}</p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-semibold text-gray-900 text-sm">{formattedDate}</p>
+                                <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${typeMeta.badgeClass}`}>
+                                  <span>{typeMeta.icon}</span> {typeMeta.label}
+                                </span>
+                                {typeMeta.type === 'regular' && schedule.has_missing_items && (
+                                  <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                                    + 📦 Missing Item
+                                  </span>
+                                )}
+                                {typeMeta.type === 'regular' && schedule.has_returned_items && (
+                                  <span className="text-[10px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
+                                    + ↩️ Return Item
+                                  </span>
+                                )}
+                              </div>
                               <div className="flex flex-wrap gap-2 mt-1">
                                 {schedule.status && (
                                   <span className={`badge text-[10px] font-semibold ${
@@ -1164,7 +1181,9 @@ export default function MySubscriptions() {
                                      '⏳ Pending'}
                                   </span>
                                 )}
-                                {schedule.is_window_open ? (
+                                {schedule.is_missing_delivery ? (
+                                  <span className="badge badge-red text-[10px]">🔒 Missing Item Delivery (Cannot Modify)</span>
+                                ) : schedule.is_window_open ? (
                                   <span className="badge badge-green text-[10px]">⏳ Open for changes</span>
                                 ) : (
                                   <span className="badge badge-red text-[10px]">🔒 Locked (Past 8 PM before delivery)</span>
@@ -1177,7 +1196,7 @@ export default function MySubscriptions() {
                               </div>
                             </div>
 
-                            {schedule.is_window_open && !isEditing && (
+                            {!schedule.is_missing_delivery && schedule.can_edit !== false && schedule.is_window_open && !isEditing && (
                               <button
                                 onClick={() => startEditSchedule(schedule)}
                                 className="btn-primary text-xs py-1.5 px-3"
@@ -1463,7 +1482,7 @@ export default function MySubscriptions() {
                     )}
 
                     {/* Delivery Schedule & Selections */}
-                    {sub.Package?.SeasonalConfig && (
+                    {(sub.Package?.SeasonalConfig || (sub.Schedules && sub.Schedules.length > 0)) && (
                       <div className="space-y-3">
                         <p className="text-xs font-semibold text-gray-600 uppercase tracking-wider">Delivery Schedule & Vegetable Selections 🥦</p>
                         <div className="grid grid-cols-1 gap-2 max-h-[300px] overflow-y-auto pr-1">
@@ -1471,9 +1490,11 @@ export default function MySubscriptions() {
                             sub.Schedules.map(sched => {
                               const dateObj = new Date(sched.scheduled_date);
                               const formattedDate = dateObj.toLocaleDateString("en-IN", { weekday: 'short', day: 'numeric', month: 'short' });
+                              const typeMeta = getDeliveryTypeMeta(sched);
 
                               const fixedProductIds = sub.Items?.filter(i => i.is_fixed && i.Product?.status === 'active' && i.Product?.is_package_active !== false).map(i => i.product_id) || [];
                               const selections = sched.SeasonalSelections || [];
+                              const deliveredOrSpecialItems = (sched.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
 
                               const customFixed = selections.filter(sel => fixedProductIds.includes(sel.product_id));
                               const customSeasonal = selections.filter(sel => !fixedProductIds.includes(sel.product_id));
@@ -1481,41 +1502,69 @@ export default function MySubscriptions() {
                               const hasSeasonalSelections = customSeasonal.length > 0;
 
                               return (
-                                <div key={sched.id} className="bg-white/40 border border-gray-200 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+                                <div key={sched.id} className={`border rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs ${typeMeta.type === 'regular' ? 'bg-white/40 border-gray-200' : typeMeta.cardClass}`}>
                                   <div>
-                                    <p className="font-semibold text-gray-900">{formattedDate} ({sched.status})</p>
-
-                                    {/* Seasonal Selections */}
-                                    <div className="mt-1.5 flex flex-wrap gap-1.5 items-center">
-                                      <span className="text-[9px] text-gray-500 font-semibold uppercase tracking-wider mr-1">Seasonal:</span>
-                                      {hasSeasonalSelections ? (
-                                        customSeasonal.map(sel => (
-                                          <span key={sel.id} className="bg-fresh-950/40 border border-fresh-850/50 text-fresh-600 text-xs px-2 py-0.5 rounded-lg">
-                                            {sel.Product?.name} ({parseFloat(sel.qty_gm)}{sel.Product?.unit})
-                                          </span>
-                                        ))
-                                      ) : (
-                                        <span className="text-xs text-yellow-500/80 italic">No seasonal vegetables selected</span>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <p className="font-semibold text-gray-900">{formattedDate} ({sched.status})</p>
+                                      <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${typeMeta.badgeClass}`}>
+                                        <span>{typeMeta.icon}</span> {typeMeta.label}
+                                      </span>
+                                      {typeMeta.type === 'regular' && sched.has_missing_items && (
+                                        <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                                          + 📦 Missing Item
+                                        </span>
+                                      )}
+                                      {typeMeta.type === 'regular' && sched.has_returned_items && (
+                                        <span className="text-[10px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
+                                          + ↩️ Return Item
+                                        </span>
                                       )}
                                     </div>
 
-                                    {/* Fixed Selections */}
-                                    <div className="mt-1 flex flex-wrap gap-1.5 items-center">
-                                      <span className="text-[9px] text-gray-500 font-semibold uppercase tracking-wider mr-1">Fixed:</span>
-                                      {customFixed.length > 0 ? (
-                                        customFixed.map(sel => (
-                                          <span key={sel.id} className="bg-gray-100 border border-gray-300 text-gray-700 text-xs px-2 py-0.5 rounded-lg">
-                                            {sel.Product?.name} ({parseFloat(sel.qty_gm)}{sel.Product?.unit})
+                                    {typeMeta.type !== 'regular' && deliveredOrSpecialItems.length > 0 ? (
+                                      <div className="mt-1.5 flex flex-wrap gap-1.5 items-center">
+                                        <span className="text-[9px] text-gray-600 font-semibold uppercase tracking-wider mr-1">Items:</span>
+                                        {deliveredOrSpecialItems.map(di => (
+                                          <span key={di.id} className={`border text-xs px-2 py-0.5 rounded-lg font-medium ${typeMeta.badgeClass}`}>
+                                            {di.Product?.name} ({parseFloat(di.qty_gm)}{di.Product?.unit || 'gm'})
                                           </span>
-                                        ))
-                                      ) : (
-                                        sub.Items?.filter(i => i.is_fixed && i.Product?.status === 'active' && i.Product?.is_package_active !== false).map(item => (
-                                          <span key={item.id} className="bg-gray-100/60 border border-gray-750 text-gray-600 text-xs px-2 py-0.5 rounded-lg">
-                                            {item.Product?.name} ({parseFloat(item.qty_gm)}{item.Product?.unit})
-                                          </span>
-                                        ))
-                                      )}
-                                    </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {/* Seasonal Selections */}
+                                        <div className="mt-1.5 flex flex-wrap gap-1.5 items-center">
+                                          <span className="text-[9px] text-gray-500 font-semibold uppercase tracking-wider mr-1">Seasonal:</span>
+                                          {hasSeasonalSelections ? (
+                                            customSeasonal.map(sel => (
+                                              <span key={sel.id} className="bg-fresh-950/40 border border-fresh-850/50 text-fresh-600 text-xs px-2 py-0.5 rounded-lg">
+                                                {sel.Product?.name} ({parseFloat(sel.qty_gm)}{sel.Product?.unit})
+                                              </span>
+                                            ))
+                                          ) : (
+                                            <span className="text-xs text-yellow-500/80 italic">No seasonal vegetables selected</span>
+                                          )}
+                                        </div>
+
+                                        {/* Fixed Selections */}
+                                        <div className="mt-1 flex flex-wrap gap-1.5 items-center">
+                                          <span className="text-[9px] text-gray-500 font-semibold uppercase tracking-wider mr-1">Fixed:</span>
+                                          {customFixed.length > 0 ? (
+                                            customFixed.map(sel => (
+                                              <span key={sel.id} className="bg-gray-100 border border-gray-300 text-gray-700 text-xs px-2 py-0.5 rounded-lg">
+                                                {sel.Product?.name} ({parseFloat(sel.qty_gm)}{sel.Product?.unit})
+                                              </span>
+                                            ))
+                                          ) : (
+                                            sub.Items?.filter(i => i.is_fixed && i.Product?.status === 'active' && i.Product?.is_package_active !== false).map(item => (
+                                              <span key={item.id} className="bg-gray-100/60 border border-gray-750 text-gray-600 text-xs px-2 py-0.5 rounded-lg">
+                                                {item.Product?.name} ({parseFloat(item.qty_gm)}{item.Product?.unit})
+                                              </span>
+                                            ))
+                                          )}
+                                        </div>
+                                      </>
+                                    )}
                                   </div>
                                 </div>
                               );

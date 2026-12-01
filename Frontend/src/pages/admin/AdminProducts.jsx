@@ -1771,7 +1771,7 @@ export default function AdminProducts() {
                                         total_price: ""
                                       });
                                     }}
-                                    className="btn-primary py-1 px-3 text-xs"
+                                    className="bg-red-600 hover:bg-red-700 text-white font-semibold py-1.5 px-3 rounded-lg text-xs shadow-xs transition-colors cursor-pointer"
                                   >
                                     {isAdmin ? (isWaterOrPiece ? "Log Pcs" : "Log Weight") : (isWaterOrPiece ? "Submit Pcs" : "Submit Weight")}
                                   </button>
@@ -1781,12 +1781,12 @@ export default function AdminProducts() {
                                     {isAdmin ? (
                                       <button
                                         onClick={() => handleOpenPriceModal(matchingProduct, log)}
-                                        className="btn-primary py-1 px-3 text-xs bg-amber-600 hover:bg-amber-700 border-amber-600 flex items-center gap-1 shadow-xs cursor-pointer"
+                                        className="bg-orange-500 hover:bg-orange-600 text-white font-semibold py-1.5 px-3 rounded-lg text-xs border border-orange-500 flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
                                       >
                                         <span>₹ Enter Price</span>
                                       </button>
                                     ) : (
-                                      <span className="text-xs text-amber-700 font-medium bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                                      <span className="text-xs text-orange-700 font-semibold bg-orange-50 px-2.5 py-1 rounded-lg border border-orange-200">
                                         Price Pending
                                       </span>
                                     )}
@@ -1808,11 +1808,13 @@ export default function AdminProducts() {
                                 )}
                                 {status === "completed" && (
                                   <div className="flex items-center justify-end gap-2">
-                                    <span className="text-xs font-semibold text-emerald-700">✅ Done</span>
+                                    <span className="bg-emerald-600 text-white font-semibold py-1 px-2.5 rounded-lg text-xs shadow-xs inline-flex items-center gap-1">
+                                      ✓ Done
+                                    </span>
                                     {isAdmin && (
                                       <button
                                         onClick={() => handleOpenPriceModal(matchingProduct, log)}
-                                        className="text-xs text-blue-600 hover:underline cursor-pointer"
+                                        className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 font-semibold py-1 px-2.5 rounded-lg text-xs transition-colors cursor-pointer"
                                         title="Edit Price"
                                       >
                                         Edit Price

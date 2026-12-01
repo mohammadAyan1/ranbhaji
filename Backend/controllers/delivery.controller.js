@@ -9,6 +9,21 @@ import {
 } from "../models/index.js";
 import path from "path";
 import { generateDeliveryDates, generateWaterDeliveryDates } from "../utils/scheduleEngine.js";
+import { getDeliveryTypeInfo, calculateSubscriptionPayableAmount, DELIVERY_TYPE_LABELS } from "../utils/deliveryType.js";
+
+const getNetWalletPaidForScheduleIds = async (scheduleIds, transaction = null) => {
+    if (!Array.isArray(scheduleIds) || scheduleIds.length === 0) return 0;
+    const txns = await WalletTransaction.findAll({
+        where: { reference_id: { [Op.in]: scheduleIds } },
+        transaction
+    });
+    let net = 0;
+    for (const tx of txns) {
+        if (tx.type === 'debit') net += parseFloat(tx.amount || 0);
+        else if (tx.type === 'credit') net -= parseFloat(tx.amount || 0);
+    }
+    return Math.max(0, net);
+};
 
 export const ensureNotSunday = (dateStr) => {
     if (!dateStr) return dateStr;
@@ -99,7 +114,10 @@ export const getTodayDeliveries = async (req, res) => {
 
             if (sched.Subscription) {
                 user = sched.Subscription.User;
-                package_name = sched.is_returned_serving ? `Return Order (${sched.Subscription.Package.name})` : sched.Subscription.Package.name;
+                const typeInfo = getDeliveryTypeInfo(sched);
+                package_name = typeInfo.delivery_type === 'regular'
+                    ? sched.Subscription.Package.name
+                    : `${typeInfo.delivery_type_label} (${sched.Subscription.Package.name})`;
                 if (sched.Subscription.Address) {
                     const addr = sched.Subscription.Address;
                     address_id = addr.id;
@@ -219,10 +237,15 @@ export const getTodayDeliveries = async (req, res) => {
                 }
             }
 
+            const schedTypeInfo = getDeliveryTypeInfo(sched);
             userMap[user.id].schedules.push({
                 schedule_id: sched.id,
                 type: 'package',
                 status: sched.status,
+                delivery_type: schedTypeInfo.delivery_type,
+                delivery_type_label: schedTypeInfo.delivery_type_label,
+                is_missing_delivery: schedTypeInfo.is_missing_delivery,
+                is_returned_serving: schedTypeInfo.is_returned_serving,
                 time_slot: sched.delivery_time_slot || null,
                 package: package_name,
                 items: items
@@ -373,7 +396,9 @@ export const markDelivered = async (req, res) => {
         if (schedule.Subscription) {
             sub = schedule.Subscription;
             user = sub.User;
-            per_service_amount = parseFloat(sub.Package.price) / sub.Package.services_per_month;
+            const pkgPrice = parseFloat(sub.locked_price || sub.Package.price || 0);
+            const servicesCount = parseInt(sub.Package.services_per_month || sub.total_services || 1);
+            per_service_amount = servicesCount > 0 ? (pkgPrice / servicesCount) : 0;
             name = sub.Package.name;
 
             // Load delivery items, or auto-fill them if they don't exist
@@ -466,102 +491,126 @@ export const markDelivered = async (req, res) => {
             name = `${sub.water_type} Water (${sub.container})`;
         }
 
-        // Debit wallet
-        let newBalance = parseFloat(user.wallet_balance) - per_service_amount;
-        let newDue = parseFloat(user.due_amount);
+        const scheduleTypeInfo = getDeliveryTypeInfo(schedule);
+        let newBalance = parseFloat(user.wallet_balance || 0);
+        let newDue = parseFloat(user.due_amount || 0);
 
-        if (newBalance < 0) {
-            newDue += Math.abs(newBalance);
-            newBalance = 0;
-        }
+        let final_debit_amount = per_service_amount;
+        let debitReason = `Delivery on ${schedule.scheduled_date} — ${name}`;
 
-        await user.update({ wallet_balance: newBalance, due_amount: newDue }, { transaction: t });
-        await WalletTransaction.create({
-            user_id: user.id, amount: per_service_amount, type: 'debit',
-            reason: `Delivery on ${schedule.scheduled_date} â€” ${name}`,
-            reference_id: schedule.id
-        }, { transaction: t });
-
-        // Refund unused budget if standard subscription
         if (schedule.Subscription) {
-            let actual_cost = 0;
-            const packageMargin = parseFloat(sub.Package.margin_percent) || 0;
+            const packageMargin = parseFloat(sub.Package?.margin_percent) || 0;
             const marginMultiplier = 1 + (packageMargin / 100);
 
-            for (const item of deliveryItems) {
-                if (item.Product) {
-                    actual_cost += parseFloat(item.qty_gm) * parseFloat(item.Product.purchase_price_per_gm) * marginMultiplier;
-                }
-            }
+            const missedLogsForDate = await MissedProductLog.findAll({
+                where: { user_id: user.id, next_schedule_date: schedule.scheduled_date },
+                transaction: t
+            });
+            const missedSourceIds = [...new Set(missedLogsForDate.map(l => l.source_id).filter(Boolean))];
+            const alreadyPaidOnSource = await getNetWalletPaidForScheduleIds(missedSourceIds, t);
 
-            if (actual_cost < per_service_amount) {
-                const refund_amount = per_service_amount - actual_cost;
-                if (refund_amount > 0) {
-                    let refundBalance = newBalance;
-                    let refundDue = newDue;
-
-                    if (refundDue > 0) {
-                        if (refund_amount >= refundDue) {
-                            const remaining = refund_amount - refundDue;
-                            refundDue = 0;
-                            refundBalance += remaining;
-                        } else {
-                            refundDue -= refund_amount;
-                        }
-                    } else {
-                        refundBalance += refund_amount;
+            let unpaidCarryOverBudget = 0;
+            if (scheduleTypeInfo.delivery_type === 'regular' && missedLogsForDate.length > 0) {
+                for (const ml of missedLogsForDate) {
+                    const p = await Product.findByPk(ml.product_id, { transaction: t });
+                    if (p) {
+                        unpaidCarryOverBudget += parseFloat(ml.missed_qty || 0) * parseFloat(p.purchase_price_per_gm || 0) * marginMultiplier;
                     }
-
-                    newBalance = refundBalance;
-                    newDue = refundDue;
-
-                    await user.update({ wallet_balance: newBalance, due_amount: newDue }, { transaction: t });
-                    await WalletTransaction.create({
-                        user_id: user.id,
-                        amount: refund_amount,
-                        type: 'credit',
-                        reason: `Refund for unused package budget on ${schedule.scheduled_date}`,
-                        reference_id: schedule.id
-                    }, { transaction: t });
+                }
+                if (alreadyPaidOnSource >= per_service_amount - 0.5) {
+                    unpaidCarryOverBudget = 0;
                 }
             }
+
+            let alreadyPaidOnReturnOriginal = false;
+            if (scheduleTypeInfo.is_returned_serving) {
+                const returnedLogsForDate = await ReturnedProductLog.findAll({
+                    where: { user_id: user.id, next_schedule_date: schedule.scheduled_date },
+                    transaction: t
+                });
+                const retDates = [...new Set(returnedLogsForDate.map(l => l.returned_date).filter(Boolean))];
+                if (retDates.length > 0) {
+                    const origSchedules = await DeliverySchedule.findAll({
+                        where: { subscription_id: sub.id, scheduled_date: { [Op.in]: retDates } },
+                        attributes: ['id'],
+                        transaction: t
+                    });
+                    const origIds = origSchedules.map(s => s.id);
+                    const paidOnOrig = await getNetWalletPaidForScheduleIds(origIds, t);
+                    if (paidOnOrig > 0) {
+                        alreadyPaidOnReturnOriginal = true;
+                    }
+                }
+            }
+
+            const payableCalc = calculateSubscriptionPayableAmount({
+                deliveryType: scheduleTypeInfo.delivery_type,
+                perServiceAmount: per_service_amount,
+                marginPercent: packageMargin,
+                deliveryItems,
+                alreadyPaidOnSource,
+                alreadyPaidOnReturnOriginal,
+                unpaidCarryOverBudget
+            });
+
+            final_debit_amount = payableCalc.payableAmount;
+
+            if (scheduleTypeInfo.delivery_type === 'missing_delivery') {
+                debitReason = `Missing Item Delivery on ${schedule.scheduled_date} — ${name}`;
+            } else if (scheduleTypeInfo.delivery_type === 'return_item' || scheduleTypeInfo.delivery_type === 'return_order') {
+                debitReason = `${scheduleTypeInfo.delivery_type_label} on ${schedule.scheduled_date} — ${name}`;
+            } else if (payableCalc.isPartialDelivery) {
+                debitReason = `Delivery on ${schedule.scheduled_date} — ${name} (Partial: ${payableCalc.deliveredItemsCount}/${payableCalc.totalNonZeroItems} items delivered)`;
+            }
+        } else if (schedule.WaterSubscription && scheduleTypeInfo.is_returned_serving) {
+            final_debit_amount = 0;
         }
 
-        // --- NEW LOGIC: Deduct for Carried-over Items ---
-        const carriedOverLogs = await MissedProductLog.findAll({
-            where: { user_id: user.id, next_schedule_date: schedule.scheduled_date },
-            transaction: t
-        });
+        // Reconcile against any prior manual wallet debit for this exact schedule (prevents double charge & refunds over-deduction on partial deliveries)
+        const existingSchedulePaid = await getNetWalletPaidForScheduleIds([schedule.id], t);
+        const netDelta = Math.round((final_debit_amount - existingSchedulePaid) * 100) / 100;
 
-        if (carriedOverLogs.length > 0) {
-            let carryOverDebit = 0;
-            for (const log of carriedOverLogs) {
-                const p = await Product.findByPk(log.product_id, { transaction: t });
-                if (p) {
-                    carryOverDebit += parseFloat(log.missed_qty) * parseFloat(p.purchase_price_per_gm);
-                }
+        if (netDelta > 0) {
+            newBalance -= netDelta;
+            if (newBalance < 0) {
+                newDue += Math.abs(newBalance);
+                newBalance = 0;
             }
+            newBalance = Math.round(newBalance * 100) / 100;
+            newDue = Math.round(newDue * 100) / 100;
 
-            if (carryOverDebit > 0) {
-                let currentBalance = newBalance;
-                let currentDue = newDue;
-
-                currentBalance -= carryOverDebit;
-                if (currentBalance < 0) {
-                    currentDue += Math.abs(currentBalance);
-                    currentBalance = 0;
+            await user.update({ wallet_balance: newBalance, due_amount: newDue }, { transaction: t });
+            await WalletTransaction.create({
+                user_id: user.id,
+                amount: netDelta,
+                type: 'debit',
+                reason: debitReason,
+                reference_id: schedule.id
+            }, { transaction: t });
+        } else if (netDelta < 0) {
+            const refund_amount = Math.abs(netDelta);
+            if (newDue > 0) {
+                if (refund_amount >= newDue) {
+                    const remaining = refund_amount - newDue;
+                    newDue = 0;
+                    newBalance += remaining;
+                } else {
+                    newDue -= refund_amount;
                 }
-
-                newBalance = currentBalance;
-                newDue = currentDue;
-
-                await user.update({ wallet_balance: newBalance, due_amount: newDue }, { transaction: t });
-                await WalletTransaction.create({
-                    user_id: user.id, amount: carryOverDebit, type: 'debit',
-                    reason: `Deduction for returned/missed items delivered on ${schedule.scheduled_date}`,
-                    reference_id: schedule.id
-                }, { transaction: t });
+            } else {
+                newBalance += refund_amount;
             }
+            newBalance = Math.round(newBalance * 100) / 100;
+            newDue = Math.round(newDue * 100) / 100;
+
+            await user.update({ wallet_balance: newBalance, due_amount: newDue }, { transaction: t });
+            await WalletTransaction.create({
+                user_id: user.id,
+                amount: refund_amount,
+                type: 'credit',
+                reason: `Adjustment refund for undelivered/missed items on ${schedule.scheduled_date}`,
+                reference_id: schedule.id
+            }, { transaction: t });
         }
 
         await schedule.update({
@@ -575,12 +624,13 @@ export const markDelivered = async (req, res) => {
             delivery_longitude: delivery_lng
         }, { transaction: t });
 
-        const newCompleted = sub.services_completed + 1;
+        const shouldCountServing = scheduleTypeInfo.delivery_type === 'regular';
+        const newCompleted = shouldCountServing ? (sub.services_completed + 1) : sub.services_completed;
         const totalServices = sub.total_services;
         let isFullyDelivered = newCompleted >= totalServices;
 
         // --- NEW LOGIC: Post-paid Serving Generation ---
-        if (schedule.Subscription && newCompleted === totalServices && sub.renewal_count >= 3 && !sub.postpaid_serving_given) {
+        if (shouldCountServing && schedule.Subscription && newCompleted === totalServices && sub.renewal_count >= 3 && !sub.postpaid_serving_given) {
             const lastSchedule = await DeliverySchedule.findOne({
                 where: { subscription_id: sub.id },
                 order: [['scheduled_date', 'DESC']],
@@ -651,11 +701,15 @@ export const markDelivered = async (req, res) => {
 
         for (const item of itemsForStockDeduction) {
             if (item.Product) {
+                const qtyDeduct = (item.packed_qty !== null && item.packed_qty !== undefined)
+                    ? parseFloat(item.packed_qty)
+                    : parseFloat(item.qty_gm || 0);
+                if (qtyDeduct <= 0) continue;
+
                 const product = await Product.findByPk(item.product_id, { transaction: t });
                 if (product) {
                     const currentStock = parseFloat(product.current_stock || 0);
                     const soldQty = parseFloat(product.total_sold_qty || 0);
-                    const qtyDeduct = parseFloat(item.qty_gm || 0);
 
                     await product.update({
                         current_stock: currentStock - qtyDeduct,
@@ -759,7 +813,7 @@ export const requestReturn = async (req, res) => {
 export const reviewReturn = async (req, res) => {
     const t = await sequelize.transaction();
     try {
-        const { status, will_purchase, is_rescheduled, reschedule_date, add_to_stock, is_waste } = req.body; // 'approved' or 'rejected'
+        const { status, will_purchase, is_rescheduled, reschedule_date, add_to_stock, is_waste, waste_qty } = req.body; // 'approved' or 'rejected'
         const item = await DeliveryItem.findByPk(req.params.id, {
             include: [{
                 model: DeliverySchedule,
@@ -782,7 +836,22 @@ export const reviewReturn = async (req, res) => {
 
         if (status === 'approved') {
             const product = await Product.findByPk(item.product_id);
-            const returnQty = parseFloat(item.return_qty || item.qty_gm);
+            const returnQty = parseFloat(item.return_qty || item.qty_gm || 0);
+
+            let actualWasteQty = 0;
+            if (waste_qty !== undefined && waste_qty !== null && waste_qty !== '') {
+                const parsedWaste = parseFloat(waste_qty);
+                if (isNaN(parsedWaste) || parsedWaste < 0 || parsedWaste > returnQty) {
+                    await t.rollback();
+                    return res.status(400).json({ success: false, message: `Waste quantity must be between 0 and ${returnQty}` });
+                }
+                actualWasteQty = parsedWaste;
+            } else if (is_rescheduled) {
+                actualWasteQty = is_waste ? returnQty : 0;
+            } else {
+                actualWasteQty = add_to_stock ? 0 : returnQty;
+            }
+            const stockRestoreQty = Math.max(0, returnQty - actualWasteQty);
 
             // Always deduct from total_sold_qty since the item was returned
             await product.update({
@@ -791,23 +860,24 @@ export const reviewReturn = async (req, res) => {
 
             if (is_rescheduled) {
                 // Reschedule Delivery Flow
-                if (is_waste) {
-                    // It's a waste, log it as waste, do NOT add to stock
+                if (actualWasteQty > 0) {
                     const WasteLog = sequelize.models.WasteLog;
                     if (WasteLog) {
                         await WasteLog.create({
                             product_id: product.id,
-                            quantity: returnQty,
-                            remark: "Returned Waste (Rescheduled)"
+                            quantity: actualWasteQty,
+                            remark: stockRestoreQty > 0 ? "Returned Partial Waste (Rescheduled)" : "Returned Waste (Rescheduled)"
                         }, { transaction: t });
                     }
-                } else {
-                    // Not waste, add back to stock
+                }
+                if (stockRestoreQty > 0) {
+                    // Add good/usable quantity back to stock
                     await product.update({
-                        current_stock: parseFloat(product.current_stock || 0) + returnQty
+                        current_stock: parseFloat(product.current_stock || 0) + stockRestoreQty
                     }, { transaction: t });
                 }
 
+                const shouldPurchase = will_purchase !== undefined ? Boolean(will_purchase) : (actualWasteQty > 0);
                 const nextDateStr = reschedule_date ? ensureNotSunday(reschedule_date) : getNextDayNotSunday();
 
                 const subWhere = item.DeliverySchedule.subscription_id
@@ -823,12 +893,21 @@ export const reviewReturn = async (req, res) => {
                 });
 
                 if (!nextSchedule) {
+                    const sourceItems = await DeliveryItem.findAll({
+                        where: { schedule_id: item.schedule_id },
+                        attributes: ['id', 'return_status'],
+                        transaction: t
+                    });
+                    const nonRejectedOrReturned = sourceItems.filter(si => si.id === item.id || si.return_status !== 'none');
+                    const isFullReturn = sourceItems.length > 0 && nonRejectedOrReturned.length === sourceItems.length && (item.DeliverySchedule?.status === 'returned' || sourceItems.length > 1);
+
                     nextSchedule = await DeliverySchedule.create({
                         subscription_id: item.DeliverySchedule.subscription_id || null,
                         water_subscription_id: item.DeliverySchedule.water_subscription_id || null,
                         scheduled_date: nextDateStr,
                         status: 'pending',
-                        is_returned_serving: true
+                        is_returned_serving: true,
+                        delivery_type: isFullReturn ? 'return_order' : 'return_item'
                     }, { transaction: t });
                 }
 
@@ -840,7 +919,7 @@ export const reviewReturn = async (req, res) => {
                 if (existingNextItem) {
                     await existingNextItem.update({
                         qty_gm: parseFloat(existingNextItem.qty_gm) + returnQty,
-                        will_purchase: will_purchase || existingNextItem.will_purchase
+                        will_purchase: shouldPurchase || existingNextItem.will_purchase
                     }, { transaction: t });
                 } else {
                     await DeliveryItem.create({
@@ -848,7 +927,7 @@ export const reviewReturn = async (req, res) => {
                         product_id: item.product_id,
                         qty_gm: returnQty,
                         packed_qty: null,
-                        will_purchase: will_purchase || false
+                        will_purchase: shouldPurchase
                     }, { transaction: t });
                 }
 
@@ -870,21 +949,21 @@ export const reviewReturn = async (req, res) => {
 
             } else {
                 // Cancelled (No Reschedule) Flow
-                if (add_to_stock) {
-                    // Add back to stock
-                    await product.update({
-                        current_stock: parseFloat(product.current_stock || 0) + returnQty
-                    }, { transaction: t });
-                } else {
-                    // It's a waste, log it as waste, do NOT add to stock
+                if (actualWasteQty > 0) {
                     const WasteLog = sequelize.models.WasteLog;
                     if (WasteLog) {
                         await WasteLog.create({
                             product_id: product.id,
-                            quantity: returnQty,
-                            remark: "Returned Waste (Cancelled)"
+                            quantity: actualWasteQty,
+                            remark: stockRestoreQty > 0 ? "Returned Partial Waste (Cancelled)" : "Returned Waste (Cancelled)"
                         }, { transaction: t });
                     }
+                }
+                if (stockRestoreQty > 0) {
+                    // Add good/usable quantity back to stock
+                    await product.update({
+                        current_stock: parseFloat(product.current_stock || 0) + stockRestoreQty
+                    }, { transaction: t });
                 }
 
                 // Log in transactions with 0 amount to show it was cancelled
@@ -939,7 +1018,23 @@ export const getDeliveryHistory = async (req, res) => {
             where: { status: 'delivered' },
             order: [['actual_delivery_date', 'DESC']]
         });
-        res.status(200).json({ success: true, history: schedules });
+
+        const enrichedHistory = schedules.map(s => {
+            const obj = s.toJSON();
+            const typeInfo = getDeliveryTypeInfo(obj);
+            obj.delivery_type = typeInfo.delivery_type;
+            obj.delivery_type_label = typeInfo.delivery_type_label;
+            obj.is_missing_delivery = typeInfo.is_missing_delivery;
+            obj.is_returned_serving = typeInfo.is_returned_serving;
+            obj.DeliveryItems = (obj.DeliveryItems || []).filter(i => {
+                const qty = parseFloat(i.qty_gm || 0);
+                const packed = i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : qty;
+                return qty > 0 || packed > 0;
+            });
+            return obj;
+        });
+
+        res.status(200).json({ success: true, history: enrichedHistory });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -1032,12 +1127,17 @@ export const getCompletedDeliveries = async (req, res) => {
             }
         }
 
-        // Ensure delivery_time_slot and delivered_at are set on each delivery
+        // Ensure delivery_time_slot, delivered_at, and delivery_type are set on each delivery
         for (const delivery of deliveriesData) {
             delivery.delivery_time_slot = delivery.delivery_time_slot || delivery.Subscription?.delivery_time_slot || null;
             if (!delivery.delivered_at && delivery.actual_delivery_date) {
                 delivery.delivered_at = delivery.actual_delivery_date;
             }
+            const typeInfo = getDeliveryTypeInfo(delivery);
+            delivery.delivery_type = typeInfo.delivery_type;
+            delivery.delivery_type_label = typeInfo.delivery_type_label;
+            delivery.is_missing_delivery = typeInfo.is_missing_delivery;
+            delivery.is_returned_serving = typeInfo.is_returned_serving;
         }
 
         // Fetch all distinct delivery boys who have completed at least one delivery
@@ -1909,10 +2009,12 @@ export const getAllOrdersForDate = async (req, res) => {
                 }
             }
 
-            let totalItems = Object.values(itemsMap).map(i => ({
-                ...i,
-                packedQty: i.isPackedSet ? i.packedQty : i.totalQty
-            }));
+            let totalItems = Object.values(itemsMap)
+                .map(i => ({
+                    ...i,
+                    packedQty: i.isPackedSet ? i.packedQty : i.totalQty
+                }))
+                .filter(i => i.totalQty > 0 || i.packageQty > 0 || i.retailQty > 0 || i.packedQty > 0);
 
             if (isDispatchMode) {
                 const isWaterOnly = totalItems.every(i => (i.category || '').toLowerCase() === 'water');
@@ -1930,6 +2032,12 @@ export const getAllOrdersForDate = async (req, res) => {
                 // so admin can see all demanded items, see which ones are ready, and check/pack accordingly!
             }
 
+            const schedTypeInfo = getDeliveryTypeInfo(s, {
+                matchingMissedLogs: user ? missedLogs.filter(l => l.user_id === user.id && l.next_schedule_date === s.scheduled_date) : [],
+                matchingReturnedLogs: user ? returnedLogs.filter(l => l.user_id === user.id && l.next_schedule_date === s.scheduled_date) : [],
+                onlyMissedItemsInSchedule: totalItems.length > 0 && totalItems.every(i => i.missedQty > 0 && i.packageQty <= i.missedQty)
+            });
+
             const boyInfo = s.DeliveryBoy ? { id: s.DeliveryBoy.id, name: s.DeliveryBoy.name, phone: s.DeliveryBoy.phone } : null;
             const boyName = s.DeliveryBoy ? s.DeliveryBoy.name : null;
 
@@ -1941,13 +2049,22 @@ export const getAllOrdersForDate = async (req, res) => {
                 delivery_boy: boyInfo,
                 delivery_boy_name: boyName,
                 status: s.status,
+                delivery_type: schedTypeInfo.delivery_type,
+                delivery_type_label: schedTypeInfo.delivery_type_label,
+                is_missing_delivery: schedTypeInfo.is_missing_delivery,
+                is_returned_serving: schedTypeInfo.is_returned_serving,
+                has_missing_items: schedTypeInfo.has_missing_items,
+                has_returned_items: schedTypeInfo.has_returned_items,
                 scheduleIds: [s.id],
                 retailOrderIds: [],
                 items: totalItems
             }];
 
+            const pkgLabel = s.Subscription?.Package?.name || 'Subscription';
             const schedDescription = s.Subscription
-                ? (s.is_returned_serving ? `Return Order (${s.Subscription.Package?.name || 'Unknown'})` : (s.Subscription.Package?.name ? `Package: ${s.Subscription.Package.name}` : 'Subscription'))
+                ? (schedTypeInfo.delivery_type === 'regular'
+                    ? (s.Subscription.Package?.name ? `Package: ${s.Subscription.Package.name}` : 'Subscription')
+                    : `${schedTypeInfo.delivery_type_label} (${pkgLabel})`)
                 : (s.WaterSubscription ? `Water: ${s.WaterSubscription.water_type} (${s.WaterSubscription.container})` : 'Water Order');
 
             ordersList.push({
@@ -1959,7 +2076,12 @@ export const getAllOrdersForDate = async (req, res) => {
                 package_name: s.Subscription?.Package?.name || null,
                 user: user,
                 hasPackage: !!s.Subscription,
-                is_returned_serving: !!s.is_returned_serving,
+                delivery_type: schedTypeInfo.delivery_type,
+                delivery_type_label: schedTypeInfo.delivery_type_label,
+                is_missing_delivery: schedTypeInfo.is_missing_delivery,
+                is_returned_serving: schedTypeInfo.is_returned_serving,
+                has_missing_items: schedTypeInfo.has_missing_items,
+                has_returned_items: schedTypeInfo.has_returned_items,
                 status: s.status,
                 batch_id: s.batch_id,
                 delivery_time_slot: slot,
@@ -2005,7 +2127,9 @@ export const getAllOrdersForDate = async (req, res) => {
                 };
             }
 
-            let totalItems = Object.values(itemsMap);
+            let totalItems = Object.values(itemsMap).filter(
+                i => i.totalQty > 0 || i.retailQty > 0 || i.packedQty > 0
+            );
             if (isDispatchMode) {
                 const isWaterOnly = totalItems.every(i => (i.category || '').toLowerCase() === 'water');
                 const hasAnyCompletedItem = totalItems.some(i => i.is_production_completed);
@@ -2312,7 +2436,8 @@ export const packOrders = async (req, res) => {
                                         status: 'pending',
                                         is_locked: true,
                                         is_returned_serving: false,
-                                        is_missing_delivery: true
+                                        is_missing_delivery: true,
+                                        delivery_type: 'missing_delivery'
                                     });
                                 }
 
@@ -2382,7 +2507,8 @@ export const packOrders = async (req, res) => {
                                     status: 'pending',
                                     is_locked: true,
                                     is_returned_serving: false,
-                                    is_missing_delivery: true
+                                    is_missing_delivery: true,
+                                    delivery_type: 'missing_delivery'
                                 });
                             }
 
@@ -2956,22 +3082,29 @@ export const adminReturnOrder = async (req, res) => {
             return res.status(404).json({ success: false, message: 'User not found or order not supported for return' });
         }
 
+        const returnedItems = [];
         for (const item of schedule.DeliveryItems) {
+            const deliveredOrOrderedQty = item.packed_qty !== null && item.packed_qty !== undefined
+                ? parseFloat(item.packed_qty)
+                : parseFloat(item.qty_gm || 0);
+            if (deliveredOrOrderedQty <= 0) continue;
+
             if (item.return_status === 'none') {
                 const product = await Product.findByPk(item.product_id, { transaction: t });
                 if (product) {
                     await product.update({
-                        current_stock: parseFloat(product.current_stock || 0) + parseFloat(item.qty_gm),
-                        total_sold_qty: Math.max(0, parseFloat(product.total_sold_qty || 0) - parseFloat(item.qty_gm))
+                        current_stock: parseFloat(product.current_stock || 0) + deliveredOrOrderedQty,
+                        total_sold_qty: Math.max(0, parseFloat(product.total_sold_qty || 0) - deliveredOrOrderedQty)
                     }, { transaction: t });
                 }
                 await item.update({
                     return_status: 'approved',
-                    return_qty: item.qty_gm,
+                    return_qty: deliveredOrOrderedQty,
                     return_reason: return_reason || 'Admin returned entire order',
                     returned_by: 'admin'
                 }, { transaction: t });
             }
+            returnedItems.push({ product_id: item.product_id, qty_gm: deliveredOrOrderedQty });
         }
 
         if (schedule.water_subscription_id) {
@@ -2988,20 +3121,21 @@ export const adminReturnOrder = async (req, res) => {
                     water_subscription_id: schedule.water_subscription_id,
                     scheduled_date: nextDateStr,
                     status: 'pending',
-                    is_returned_serving: true
+                    is_returned_serving: true,
+                    delivery_type: 'return_order'
                 }, { transaction: t });
-                for (const item of schedule.DeliveryItems) {
+                for (const rItem of returnedItems) {
                     await DeliveryItem.create({
                         schedule_id: newSchedule.id,
-                        product_id: item.product_id,
-                        qty_gm: item.qty_gm,
+                        product_id: rItem.product_id,
+                        qty_gm: rItem.qty_gm,
                         packed_qty: null
                     }, { transaction: t });
                     await ReturnedProductLog.create({
                         user_id: user.id,
-                        product_id: item.product_id,
+                        product_id: rItem.product_id,
                         returned_date: schedule.scheduled_date,
-                        returned_qty: item.qty_gm,
+                        returned_qty: rItem.qty_gm,
                         next_schedule_date: newSchedule.scheduled_date
                     }, { transaction: t });
                 }
@@ -3022,20 +3156,21 @@ export const adminReturnOrder = async (req, res) => {
                     subscription_id: schedule.subscription_id,
                     scheduled_date: nextDateStr,
                     status: 'pending',
-                    is_returned_serving: true
+                    is_returned_serving: true,
+                    delivery_type: 'return_order'
                 }, { transaction: t });
-                for (const item of schedule.DeliveryItems) {
+                for (const rItem of returnedItems) {
                     await DeliveryItem.create({
                         schedule_id: newSchedule.id,
-                        product_id: item.product_id,
-                        qty_gm: item.qty_gm,
+                        product_id: rItem.product_id,
+                        qty_gm: rItem.qty_gm,
                         packed_qty: null
                     }, { transaction: t });
                     await ReturnedProductLog.create({
                         user_id: user.id,
-                        product_id: item.product_id,
+                        product_id: rItem.product_id,
                         returned_date: schedule.scheduled_date,
-                        returned_qty: item.qty_gm,
+                        returned_qty: rItem.qty_gm,
                         next_schedule_date: newSchedule.scheduled_date
                     }, { transaction: t });
                 }
@@ -3196,7 +3331,22 @@ export const getTodayIncoming = async (req, res) => {
             ]
         });
 
-        const mySchedules = schedules.filter(s => s.Subscription || s.WaterSubscription);
+        const mySchedules = schedules
+            .filter(s => s.Subscription || s.WaterSubscription)
+            .map(s => {
+                const obj = s.toJSON();
+                const typeInfo = getDeliveryTypeInfo(obj);
+                obj.delivery_type = typeInfo.delivery_type;
+                obj.delivery_type_label = typeInfo.delivery_type_label;
+                obj.is_missing_delivery = typeInfo.is_missing_delivery;
+                obj.is_returned_serving = typeInfo.is_returned_serving;
+                obj.DeliveryItems = (obj.DeliveryItems || []).filter(i => {
+                    const qty = parseFloat(i.qty_gm || 0);
+                    const packed = i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : qty;
+                    return qty > 0 || packed > 0;
+                });
+                return obj;
+            });
 
         res.status(200).json({ success: true, incoming: mySchedules });
     } catch (error) {
@@ -3294,11 +3444,13 @@ export const updateDeliveryScheduleStatus = async (req, res) => {
 
         const oldStatus = schedule.status;
         const updateData = { status };
+        const scheduleTypeInfo = getDeliveryTypeInfo(schedule);
+        const countsAsRegularServing = scheduleTypeInfo.delivery_type === 'regular';
 
         if (status === 'delivered') {
             updateData.actual_delivery_date = schedule.scheduled_date || new Date().toISOString().split('T')[0];
             updateData.delivered_at = new Date();
-            if (oldStatus !== 'delivered' && schedule.Subscription) {
+            if (oldStatus !== 'delivered' && schedule.Subscription && countsAsRegularServing) {
                 const sub = schedule.Subscription;
                 const newCompleted = (sub.services_completed || 0) + 1;
                 const subUpdates = { services_completed: newCompleted };
@@ -3310,7 +3462,7 @@ export const updateDeliveryScheduleStatus = async (req, res) => {
         } else if (oldStatus === 'delivered' && status !== 'delivered') {
             updateData.actual_delivery_date = null;
             updateData.delivered_at = null;
-            if (schedule.Subscription) {
+            if (schedule.Subscription && countsAsRegularServing) {
                 const sub = schedule.Subscription;
                 const newCompleted = Math.max(0, (sub.services_completed || 0) - 1);
                 const subUpdates = { services_completed: newCompleted };
@@ -3644,6 +3796,12 @@ export const deductServingWallet = async (req, res) => {
                         { model: User },
                         { model: Product, as: 'Product' }
                     ]
+                },
+                {
+                    model: DeliveryItem,
+                    as: 'DeliveryItems',
+                    required: false,
+                    include: [{ model: Product }]
                 }
             ],
             transaction: t
@@ -3660,17 +3818,53 @@ export const deductServingWallet = async (req, res) => {
             return res.status(404).json({ success: false, message: "User not found for this delivery schedule" });
         }
 
-        // Calculate per-serving amount including margin
+        // Calculate per-serving amount (adjusting proportionally if partial items packed/missed)
         let amount = 0;
         let packageName = "Subscription";
+        const scheduleTypeInfo = getDeliveryTypeInfo(schedule);
 
         if (schedule.Subscription) {
             const sub = schedule.Subscription;
             const pkg = sub.Package;
             packageName = pkg?.name || "Veg/Fruit Package";
-            const pkgPrice = parseFloat(sub.price || pkg?.price || 0);
+            const pkgPrice = parseFloat(sub.locked_price || sub.price || pkg?.price || 0);
             const servicesCount = parseInt(pkg?.services_per_month || sub.services_per_month || sub.total_services || 1);
-            amount = servicesCount > 0 ? (pkgPrice / servicesCount) : 0;
+            const perServiceAmount = servicesCount > 0 ? (pkgPrice / servicesCount) : 0;
+
+            const missedLogsForDate = await MissedProductLog.findAll({
+                where: { user_id: user.id, next_schedule_date: schedule.scheduled_date },
+                transaction: t
+            });
+            const missedSourceIds = [...new Set(missedLogsForDate.map(l => l.source_id).filter(Boolean))];
+            const alreadyPaidOnSource = await getNetWalletPaidForScheduleIds(missedSourceIds, t);
+
+            let alreadyPaidOnReturnOriginal = false;
+            if (scheduleTypeInfo.is_returned_serving) {
+                const retLogs = await ReturnedProductLog.findAll({
+                    where: { user_id: user.id, next_schedule_date: schedule.scheduled_date },
+                    transaction: t
+                });
+                const retDates = [...new Set(retLogs.map(l => l.returned_date).filter(Boolean))];
+                if (retDates.length > 0) {
+                    const origScheds = await DeliverySchedule.findAll({
+                        where: { subscription_id: sub.id, scheduled_date: { [Op.in]: retDates } },
+                        attributes: ['id'],
+                        transaction: t
+                    });
+                    const paidOnOrig = await getNetWalletPaidForScheduleIds(origScheds.map(s => s.id), t);
+                    if (paidOnOrig > 0) alreadyPaidOnReturnOriginal = true;
+                }
+            }
+
+            const payableCalc = calculateSubscriptionPayableAmount({
+                deliveryType: scheduleTypeInfo.delivery_type,
+                perServiceAmount,
+                marginPercent: parseFloat(pkg?.margin_percent || 0),
+                deliveryItems: schedule.DeliveryItems || [],
+                alreadyPaidOnSource,
+                alreadyPaidOnReturnOriginal
+            });
+            amount = payableCalc.payableAmount;
         } else if (schedule.WaterSubscription) {
             const waterSub = schedule.WaterSubscription;
             packageName = `${waterSub.water_type || ''} Water (${waterSub.container || ''})`;
@@ -3684,7 +3878,7 @@ export const deductServingWallet = async (req, res) => {
         }
 
         // Allow override if custom_amount is passed
-        if (custom_amount && !isNaN(parseFloat(custom_amount)) && parseFloat(custom_amount) > 0) {
+        if (custom_amount !== undefined && custom_amount !== null && custom_amount !== '' && !isNaN(parseFloat(custom_amount)) && parseFloat(custom_amount) > 0) {
             amount = parseFloat(custom_amount);
         }
 

@@ -204,6 +204,7 @@ const DeliverySchedule = sequelize.define('DeliverySchedule', {
   delivery_time_slot: { type: DataTypes.STRING(100), allowNull: true },
   is_returned_serving: { type: DataTypes.BOOLEAN, defaultValue: false },
   is_missing_delivery: { type: DataTypes.BOOLEAN, defaultValue: false },
+  delivery_type: { type: DataTypes.ENUM('regular', 'missing_delivery', 'return_item', 'return_order'), defaultValue: 'regular' },
   delivered_at: { type: DataTypes.DATE, allowNull: true }
 }, { tableName: 'delivery_schedule', timestamps: false });
 

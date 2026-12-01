@@ -7,6 +7,7 @@ import {
 } from "../models/index.js";
 import { generateDeliveryDates, generateWaterDeliveryDates } from "../utils/scheduleEngine.js";
 import { normalizeDateString, getEarliestCutoffDate, getDaysBetween, getDayAfterDate, getDayBeforeDate } from "../utils/helper.js";
+import { getDeliveryTypeInfo } from "../utils/deliveryType.js";
 
 // POST /api/subscribe
 export const subscribe = async (req, res) => {
@@ -362,6 +363,11 @@ export const getMySubscriptions = async (req, res) => {
             ]
         });
 
+        const [userMissedLogs, userReturnedLogs] = await Promise.all([
+            MissedProductLog.findAll({ where: { user_id: req.user.id } }),
+            ReturnedProductLog.findAll({ where: { user_id: req.user.id } })
+        ]);
+
         const serialized = subscriptions.map(s => {
             const obj = s.toJSON();
             if (obj.Package) {
@@ -369,13 +375,29 @@ export const getMySubscriptions = async (req, res) => {
             }
             if (obj.Schedules) {
                 obj.Schedules = obj.Schedules.map(sched => {
-                    const isMissing = Boolean(sched.is_missing_delivery);
+                    const nextMissed = userMissedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
+                    const nextReturned = userReturnedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
+                    const nonZeroItems = (sched.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
+                    const onlyMissed = nonZeroItems.length > 0 && nextMissed.length > 0 &&
+                        nonZeroItems.every(di => nextMissed.some(ml => ml.product_id === di.product_id));
+
+                    const typeInfo = getDeliveryTypeInfo(sched, {
+                        matchingMissedLogs: nextMissed,
+                        matchingReturnedLogs: nextReturned,
+                        onlyMissedItemsInSchedule: onlyMissed
+                    });
+
+                    const isLockedByType = typeInfo.is_missing_delivery || Boolean(sched.is_locked);
                     return {
                         ...sched,
-                        is_missing_delivery: isMissing,
-                        can_edit: !isMissing && !sched.is_locked && sched.status === 'pending',
-                        is_locked: isMissing ? true : sched.is_locked,
-                        delivery_type: isMissing ? 'missing_delivery' : (sched.is_returned_serving ? 'returned_serving' : 'regular')
+                        is_missing_delivery: typeInfo.is_missing_delivery,
+                        is_returned_serving: typeInfo.is_returned_serving,
+                        has_missing_items: typeInfo.has_missing_items,
+                        has_returned_items: typeInfo.has_returned_items,
+                        delivery_type: typeInfo.delivery_type,
+                        delivery_type_label: typeInfo.delivery_type_label,
+                        can_edit: !typeInfo.is_missing_delivery && !sched.is_locked && sched.status === 'pending',
+                        is_locked: isLockedByType
                     };
                 });
             }
@@ -1214,7 +1236,17 @@ export const getUpcomingSelections = async (req, res) => {
                 }
             });
 
-            const isMissing = Boolean(s.is_missing_delivery);
+            const nonZeroSchedItems = (s.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
+            const onlyMissedInSchedule = nonZeroSchedItems.length > 0 && myLogs.length > 0 &&
+                nonZeroSchedItems.every(di => myLogs.some(ml => ml.product_id === di.product_id));
+
+            const typeInfo = getDeliveryTypeInfo(s, {
+                matchingMissedLogs: myLogs,
+                matchingReturnedLogs: myReturnedLogs,
+                onlyMissedItemsInSchedule: onlyMissedInSchedule
+            });
+
+            const isMissing = typeInfo.is_missing_delivery;
             const canEdit = !isMissing && isWindowOpen && !s.is_locked;
             return {
                 id: s.id,
@@ -1225,7 +1257,11 @@ export const getUpcomingSelections = async (req, res) => {
                 is_window_open: isMissing ? false : isWindowOpen,
                 can_edit: canEdit,
                 is_missing_delivery: isMissing,
-                delivery_type: isMissing ? 'missing_delivery' : (s.is_returned_serving ? 'returned_serving' : 'regular'),
+                is_returned_serving: typeInfo.is_returned_serving,
+                has_missing_items: typeInfo.has_missing_items,
+                has_returned_items: typeInfo.has_returned_items,
+                delivery_type: typeInfo.delivery_type,
+                delivery_type_label: typeInfo.delivery_type_label,
                 lock_reason: isMissing ? "This delivery is for previously missed items and cannot be modified." : (!isWindowOpen ? "Selection window closed" : null),
                 cutoff_time: cutoffTime,
                 selections: finalSelections

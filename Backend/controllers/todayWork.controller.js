@@ -1,5 +1,6 @@
 import { RetailOrder, Subscription, WaterSubscription, User, Package, Batch, DeliverySchedule, MissedProductLog, Product } from "../models/index.js";
 import { Op } from "sequelize";
+import { getDeliveryTypeInfo } from "../utils/deliveryType.js";
 
 // GET /api/admin/today-work/orders-for-batch
 export const getOrdersForBatch = async (req, res) => {
@@ -80,6 +81,8 @@ export const getOrdersForBatch = async (req, res) => {
         schedules.forEach(s => {
             if (s.Subscription) {
                 if (!s.Subscription.User || s.Subscription.User.status !== 'active') return;
+                const typeInfo = getDeliveryTypeInfo(s);
+                const pkgName = s.Subscription.Package?.name || 'Unknown';
                 unifiedOrders.push({
                     id: `sub-${s.id}`,
                     type: 'subscription',
@@ -88,8 +91,10 @@ export const getOrdersForBatch = async (req, res) => {
                     batch: s.Batch,
                     batch_id: s.batch_id,
                     status: s.status,
+                    delivery_type: typeInfo.delivery_type,
+                    delivery_type_label: typeInfo.delivery_type_label,
                     delivery_time_slot: s.delivery_time_slot || s.Subscription?.delivery_time_slot || null,
-                    description: s.is_returned_serving ? `Return Order (${s.Subscription.Package?.name || 'Unknown'})` : `Package: ${s.Subscription.Package?.name || 'Unknown'}`,
+                    description: typeInfo.delivery_type === 'regular' ? `Package: ${pkgName}` : `${typeInfo.delivery_type_label} (${pkgName})`,
                     date: s.scheduled_date
                 });
             }
