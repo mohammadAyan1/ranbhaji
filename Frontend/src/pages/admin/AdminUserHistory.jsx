@@ -374,7 +374,7 @@ export default function AdminUserHistory() {
     }
   };
 
-  const handleDeductServingWallet = async (serving, pkg, sIdx) => {
+  const handleDeductServingWallet = async (serving, pkg, servingDisplayLabel) => {
     if (!serving || !pkg) return;
 
     const margin = parseFloat(pkg.margin_percent || pkg.seasonal_config?.margin_percent || 0);
@@ -386,15 +386,16 @@ export default function AdminUserHistory() {
       : fallbackAmount;
     const formattedAmount = amount.toFixed(2);
     const dateFormatted = serving.scheduled_date || (serving.actual_delivery_date ? serving.actual_delivery_date.split('T')[0] : 'N/A');
+    const labelStr = servingDisplayLabel || 'Delivery';
 
     if (serving.is_debited) {
       const reConfirm = window.confirm(
-        `⚠️ Is serving (#${sIdx + 1} - ${dateFormatted}) ke liye pehle hi ₹${parseFloat(serving.debited_amount || amount).toFixed(2)} deduct ho chuka hai.\n\nKya aap sach me dobara ₹${formattedAmount} deduct karna chahte hain?`
+        `⚠️ ${labelStr} (${dateFormatted}) ke liye pehle hi ₹${parseFloat(serving.debited_amount || amount).toFixed(2)} deduct ho chuka hai.\n\nKya aap sach me dobara ₹${formattedAmount} deduct karna chahte hain?`
       );
       if (!reConfirm) return;
     } else {
       const confirmDeduct = window.confirm(
-        `User "${currentUserInfo?.name || 'User'}" ke wallet se Serving #${sIdx + 1} (${dateFormatted}) ke liye ₹${formattedAmount} (margin included) deduct karein?\n\nTransaction ki date serving ki date (${dateFormatted}) hi rahegi.`
+        `User "${currentUserInfo?.name || 'User'}" ke wallet se ${labelStr} (${dateFormatted}) ke liye ₹${formattedAmount} (margin included) deduct karein?\n\nTransaction ki date serving ki date (${dateFormatted}) hi rahegi.`
       );
       if (!confirmDeduct) return;
     }
@@ -1950,13 +1951,30 @@ export default function AdminUserHistory() {
                         </div>
 
                         {/* Package Servings & Delivery Management */}
-                        {pkg.servings && pkg.servings.length > 0 && (
+                        {pkg.servings && pkg.servings.length > 0 && (() => {
+                          let regularSeq = 0;
+                          const servingsWithNumbers = pkg.servings.map(srv => {
+                            const tMeta = getDeliveryTypeMeta(srv);
+                            const regularNumber = tMeta.type === 'regular' ? ++regularSeq : null;
+                            return { ...srv, _typeMeta: tMeta, _regularNumber: regularNumber };
+                          });
+                          const regularServingsCount = regularSeq;
+                          const extraDeliveriesCount = pkg.servings.length - regularServingsCount;
+
+                          return (
                           <div className="mt-4 pt-3 border-t border-gray-100 space-y-2.5">
                             <div className="flex items-center justify-between flex-wrap gap-2">
                               <div>
-                                <p className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
-                                  <span>📦</span> Package Servings / Deliveries ({pkg.servings.length})
-                                </p>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <p className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
+                                    <span>📦</span> Package Servings ({regularServingsCount})
+                                  </p>
+                                  {extraDeliveriesCount > 0 && (
+                                    <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                                      + {extraDeliveriesCount} Carry-Over / Return Delivery
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-[11px] text-gray-400">
                                   Har serving ka status badlein aur sabji / quantities customize karein.
                                 </p>
@@ -1965,7 +1983,7 @@ export default function AdminUserHistory() {
                                 const margin = parseFloat(pkg.margin_percent || pkg.seasonal_config?.margin_percent || 0);
                                 const budget = parseFloat(pkg.seasonal_config?.per_service_budget || 0);
                                 const perServiceWithMargin = parseFloat(pkg.per_service_price || pkg.seasonal_config?.per_service_price || (budget * (1 + margin / 100)) || 0);
-                                const pkgPrice = parseFloat(pkg.package_price || pkg.seasonal_config?.package_price || (perServiceWithMargin * (pkg.services_per_month || pkg.servings?.length || 1)) || 0);
+                                const pkgPrice = parseFloat(pkg.package_price || pkg.seasonal_config?.package_price || (perServiceWithMargin * (pkg.services_per_month || regularServingsCount || 1)) || 0);
 
                                 return (
                                   <div className="flex items-center gap-2 flex-wrap">
@@ -1991,7 +2009,7 @@ export default function AdminUserHistory() {
                             </div>
 
                             <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                              {pkg.servings.map((serving, sIdx) => {
+                              {servingsWithNumbers.map((serving, sIdx) => {
                                 const rawDate = serving.scheduled_date || serving.actual_delivery_date;
                                 const formattedDate = rawDate ? new Date(rawDate).toLocaleDateString("en-IN", {
                                   weekday: 'short', day: 'numeric', month: 'short', year: 'numeric'
@@ -2003,7 +2021,8 @@ export default function AdminUserHistory() {
                                 const sPayableAmount = (serving.payable_amount !== undefined && serving.payable_amount !== null)
                                   ? parseFloat(serving.payable_amount)
                                   : sPerServiceWithMargin;
-                                const typeMeta = getDeliveryTypeMeta(serving);
+                                const typeMeta = serving._typeMeta;
+                                const displayServingLabel = serving._regularNumber ? `Serving #${serving._regularNumber}` : typeMeta.label;
 
                                 return (
                                   <div
@@ -2012,9 +2031,11 @@ export default function AdminUserHistory() {
                                   >
                                     <div className="flex items-center justify-between flex-wrap gap-2">
                                       <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-xs font-bold text-gray-800 bg-gray-200/80 px-2 py-0.5 rounded">
-                                          Serving #{sIdx + 1}
-                                        </span>
+                                        {serving._regularNumber && (
+                                          <span className="text-xs font-bold text-gray-800 bg-gray-200/80 px-2 py-0.5 rounded">
+                                            Serving #{serving._regularNumber}
+                                          </span>
+                                        )}
                                         <span className={`text-[11px] font-bold border px-2.5 py-0.5 rounded-full flex items-center gap-1 shadow-2xs ${typeMeta.badgeClass}`}>
                                           <span>{typeMeta.icon}</span> {typeMeta.label}
                                         </span>
@@ -2048,7 +2069,7 @@ export default function AdminUserHistory() {
                                         ) : (
                                           <button
                                             type="button"
-                                            onClick={() => openRescheduleModal(pkg, serving, sIdx)}
+                                            onClick={() => openRescheduleModal(pkg, serving, serving._regularNumber ? serving._regularNumber - 1 : sIdx)}
                                             className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-0.5 rounded-md flex items-center gap-1 transition-colors cursor-pointer"
                                             title="Reschedule this serving and subsequent deliveries"
                                           >
@@ -2065,7 +2086,7 @@ export default function AdminUserHistory() {
                                           <button
                                             type="button"
                                             disabled={deductingServingId === serving.id}
-                                            onClick={() => handleDeductServingWallet(serving, pkg, sIdx)}
+                                            onClick={() => handleDeductServingWallet(serving, pkg, displayServingLabel)}
                                             className="text-[11px] font-bold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 px-2.5 py-0.5 rounded-md flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
                                             title={`Debited: ₹${parseFloat(serving.debited_amount || sPayableAmount).toFixed(2)} on serving date (${serving.scheduled_date}). Click to re-deduct.`}
                                           >
@@ -2076,7 +2097,7 @@ export default function AdminUserHistory() {
                                           <button
                                             type="button"
                                             disabled={deductingServingId === serving.id}
-                                            onClick={() => handleDeductServingWallet(serving, pkg, sIdx)}
+                                            onClick={() => handleDeductServingWallet(serving, pkg, displayServingLabel)}
                                             className="text-[11px] font-bold text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-300 px-2.5 py-0.5 rounded-md flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
                                             title={`Serving date (${serving.scheduled_date}) par user ke wallet se ₹${sPayableAmount.toFixed(2)} deduct karein`}
                                           >
@@ -2196,7 +2217,8 @@ export default function AdminUserHistory() {
                               })}
                             </div>
                           </div>
-                        )}
+                          );
+                        })()}
 
                         {pkg.deliveries && pkg.deliveries.length > 0 && (
                           <div className="mt-4 pt-3 border-t border-gray-100">

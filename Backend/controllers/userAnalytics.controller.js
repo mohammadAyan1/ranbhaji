@@ -553,7 +553,14 @@ export const getUserAnalytics = async (req, res) => {
                             unit: item.Product.unit,
                             category: item.Product.category
                         });
-                        addProductStat(item.Product, qty, 'retail');
+                        if (order.delivery_status === 'delivered') {
+                            const deliveredQty = (item.packed_qty !== null && item.packed_qty !== undefined)
+                                ? parseFloat(item.packed_qty)
+                                : qty;
+                            if (deliveredQty > 0) {
+                                addProductStat(item.Product, deliveredQty, 'retail');
+                            }
+                        }
                     }
                 });
             }
@@ -651,18 +658,25 @@ export const getUserAnalytics = async (req, res) => {
             });
             const isMissingDelivery = typeInfo.is_missing_delivery;
 
-            if (schedule.DeliveryItems && schedule.DeliveryItems.length > 0) {
-                schedule.DeliveryItems.forEach(item => {
-                    if (item.Product && parseFloat(item.qty_gm || 0) > 0) {
-                        addProductStat(item.Product, parseFloat(item.qty_gm || 0), 'package');
-                    }
-                });
-            } else if (schedule.SeasonalSelections && schedule.SeasonalSelections.length > 0) {
-                schedule.SeasonalSelections.forEach(sel => {
-                    if (sel.Product && parseFloat(sel.qty_gm || 0) > 0) {
-                        addProductStat(sel.Product, parseFloat(sel.qty_gm || 0), 'package');
-                    }
-                });
+            if (schedule.status === 'delivered') {
+                if (schedule.DeliveryItems && schedule.DeliveryItems.length > 0) {
+                    schedule.DeliveryItems.forEach(item => {
+                        if (item.Product) {
+                            const deliveredQty = (item.packed_qty !== null && item.packed_qty !== undefined)
+                                ? parseFloat(item.packed_qty)
+                                : parseFloat(item.qty_gm || 0);
+                            if (deliveredQty > 0) {
+                                addProductStat(item.Product, deliveredQty, 'package');
+                            }
+                        }
+                    });
+                } else if (schedule.SeasonalSelections && schedule.SeasonalSelections.length > 0) {
+                    schedule.SeasonalSelections.forEach(sel => {
+                        if (sel.Product && parseFloat(sel.qty_gm || 0) > 0) {
+                            addProductStat(sel.Product, parseFloat(sel.qty_gm || 0), 'package');
+                        }
+                    });
+                }
             }
 
             // Track all servings for Admin
