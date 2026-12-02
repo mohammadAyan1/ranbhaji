@@ -1167,6 +1167,11 @@ export default function MySubscriptions() {
                                   </span>
                                 )}
                               </div>
+                              {schedule.delivery_reason && (
+                                <p className="text-[11px] font-medium text-amber-800 bg-amber-50/80 border border-amber-200 rounded-md px-2 py-1 mt-1 w-fit">
+                                  📌 {schedule.delivery_reason}
+                                </p>
+                              )}
                               <div className="flex flex-wrap gap-2 mt-1">
                                 {schedule.status && (
                                   <span className={`badge text-[10px] font-semibold ${
@@ -1526,6 +1531,11 @@ export default function MySubscriptions() {
                                         </span>
                                       )}
                                     </div>
+                                    {sched.delivery_reason && (
+                                      <p className="text-[11px] font-medium text-amber-800 mt-1">
+                                        📌 {sched.delivery_reason}
+                                      </p>
+                                    )}
 
                                     {typeMeta.type !== 'regular' && deliveredOrSpecialItems.length > 0 ? (
                                       <div className="mt-1.5 flex flex-wrap gap-1.5 items-center">

@@ -9,6 +9,89 @@ import { generateDeliveryDates, generateWaterDeliveryDates } from "../utils/sche
 import { normalizeDateString, getEarliestCutoffDate, getDaysBetween, getDayAfterDate, getDayBeforeDate } from "../utils/helper.js";
 import { getDeliveryTypeInfo } from "../utils/deliveryType.js";
 
+const formatShortDate = (dateStr) => {
+    if (!dateStr) return null;
+    const parts = String(dateStr).split('T')[0].split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return dateStr;
+    const d = new Date(parts[0], parts[1] - 1, parts[2]);
+    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+};
+
+const buildSourceMeta = ({ schedule, subSchedules = [], missedLogs = [], returnedLogs = [], typeInfo, regularNumberById = {} }) => {
+    const subSchedIds = new Set(subSchedules.map(ss => ss.id));
+    const relevantMissed = missedLogs.filter(l =>
+        l.next_schedule_date === schedule.scheduled_date &&
+        (!l.source_id || subSchedIds.size === 0 || subSchedIds.has(l.source_id))
+    );
+    const relevantReturned = returnedLogs.filter(l => l.next_schedule_date === schedule.scheduled_date);
+
+    let sourceDate = null;
+    let sourceScheduleId = null;
+    let sourceServingNumber = null;
+
+    if (typeInfo.is_missing_delivery || relevantMissed.length > 0) {
+        const firstMissed = relevantMissed[0];
+        if (firstMissed) {
+            sourceDate = firstMissed.missed_date || null;
+            sourceScheduleId = firstMissed.source_id || null;
+            if (!sourceScheduleId && sourceDate) {
+                const srcSched = subSchedules.find(ss => ss.scheduled_date === sourceDate);
+                if (srcSched) sourceScheduleId = srcSched.id;
+            }
+            if (sourceScheduleId && regularNumberById[sourceScheduleId]) {
+                sourceServingNumber = regularNumberById[sourceScheduleId];
+            }
+        }
+    }
+
+    let returnedFromDate = null;
+    if (typeInfo.is_returned_serving || relevantReturned.length > 0) {
+        const firstRet = relevantReturned[0];
+        if (firstRet) {
+            returnedFromDate = firstRet.returned_date || null;
+            if (!sourceDate) {
+                sourceDate = returnedFromDate;
+                const srcSched = subSchedules.find(ss => ss.scheduled_date === returnedFromDate);
+                if (srcSched) {
+                    sourceScheduleId = srcSched.id;
+                    if (regularNumberById[srcSched.id]) {
+                        sourceServingNumber = regularNumberById[srcSched.id];
+                    }
+                }
+            }
+        }
+    }
+
+    const missedFromDate = relevantMissed[0]?.missed_date || (typeInfo.is_missing_delivery ? sourceDate : null);
+    const targetDateFormatted = formatShortDate(schedule.scheduled_date);
+    const sourceDateFormatted = formatShortDate(sourceDate);
+    const servingPart = sourceServingNumber ? `Serving #${sourceServingNumber} (${sourceDateFormatted})` : sourceDateFormatted;
+
+    let delivery_reason = null;
+    if (typeInfo.delivery_type === 'missing_delivery' && sourceDateFormatted) {
+        delivery_reason = `Items missed from ${servingPart} scheduled for delivery on ${targetDateFormatted}.`;
+    } else if (typeInfo.delivery_type === 'return_item' && sourceDateFormatted) {
+        delivery_reason = `Replacement for returned item(s) from ${servingPart} scheduled for ${targetDateFormatted}.`;
+    } else if (typeInfo.delivery_type === 'return_order' && sourceDateFormatted) {
+        delivery_reason = `Replacement for returned order from ${servingPart} scheduled for ${targetDateFormatted}.`;
+    } else if (typeInfo.delivery_type === 'regular' && relevantMissed.length > 0 && sourceDateFormatted) {
+        delivery_reason = `Includes missed items carried over from ${servingPart}.`;
+    } else if (typeInfo.delivery_type === 'regular' && relevantReturned.length > 0 && formatShortDate(returnedFromDate)) {
+        delivery_reason = `Includes returned item(s) carried over from ${formatShortDate(returnedFromDate)}.`;
+    }
+
+    return {
+        missed_from_date: missedFromDate || null,
+        missed_from_schedule_id: relevantMissed.length > 0 ? sourceScheduleId : null,
+        missed_from_serving_number: relevantMissed.length > 0 ? sourceServingNumber : null,
+        returned_from_date: returnedFromDate || null,
+        source_date: sourceDate || null,
+        source_schedule_id: sourceScheduleId || null,
+        source_serving_number: sourceServingNumber || null,
+        delivery_reason
+    };
+};
+
 // POST /api/subscribe
 export const subscribe = async (req, res) => {
     const t = await sequelize.transaction();
@@ -375,7 +458,8 @@ export const getMySubscriptions = async (req, res) => {
             }
             if (obj.Schedules) {
                 let regularSeq = 0;
-                obj.Schedules = obj.Schedules.map(sched => {
+                const regularNumberById = {};
+                const preResolved = obj.Schedules.map(sched => {
                     const nextMissed = userMissedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
                     const nextReturned = userReturnedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
                     const nonZeroItems = (sched.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
@@ -388,8 +472,22 @@ export const getMySubscriptions = async (req, res) => {
                         onlyMissedItemsInSchedule: onlyMissed
                     });
 
-                    const isLockedByType = typeInfo.is_missing_delivery || Boolean(sched.is_locked);
                     const servingNumber = typeInfo.delivery_type === 'regular' ? ++regularSeq : null;
+                    if (servingNumber) regularNumberById[sched.id] = servingNumber;
+                    return { sched, typeInfo, servingNumber };
+                });
+
+                obj.Schedules = preResolved.map(({ sched, typeInfo, servingNumber }) => {
+                    const isLockedByType = typeInfo.is_missing_delivery || Boolean(sched.is_locked);
+                    const sourceMeta = buildSourceMeta({
+                        schedule: sched,
+                        subSchedules: obj.Schedules,
+                        missedLogs: userMissedLogs,
+                        returnedLogs: userReturnedLogs,
+                        typeInfo,
+                        regularNumberById
+                    });
+
                     return {
                         ...sched,
                         serving_number: servingNumber,
@@ -399,6 +497,7 @@ export const getMySubscriptions = async (req, res) => {
                         has_returned_items: typeInfo.has_returned_items,
                         delivery_type: typeInfo.delivery_type,
                         delivery_type_label: typeInfo.delivery_type_label,
+                        ...sourceMeta,
                         can_edit: !typeInfo.is_missing_delivery && !sched.is_locked && sched.status === 'pending',
                         is_locked: isLockedByType
                     };
@@ -1186,7 +1285,32 @@ export const getUpcomingSelections = async (req, res) => {
 
         const now = new Date();
         let regularServingCounter = 0;
-        const formattedSchedules = schedules.map(s => {
+        const regularNumberById = {};
+        const subScheduleIdsSet = new Set(schedules.map(sc => sc.id));
+
+        const preProcessedSchedules = schedules.map(s => {
+            const myLogs = missedLogs.filter(l =>
+                l.next_schedule_date === s.scheduled_date &&
+                (!l.source_id || subScheduleIdsSet.has(l.source_id))
+            );
+            const myReturnedLogs = returnedLogs.filter(l => l.next_schedule_date === s.scheduled_date);
+            const nonZeroSchedItems = (s.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
+            const onlyMissedInSchedule = nonZeroSchedItems.length > 0 && myLogs.length > 0 &&
+                nonZeroSchedItems.every(di => myLogs.some(ml => ml.product_id === di.product_id));
+
+            const typeInfo = getDeliveryTypeInfo(s, {
+                matchingMissedLogs: myLogs,
+                matchingReturnedLogs: myReturnedLogs,
+                onlyMissedItemsInSchedule: onlyMissedInSchedule
+            });
+
+            const servingNumber = typeInfo.delivery_type === 'regular' ? ++regularServingCounter : null;
+            if (servingNumber) regularNumberById[s.id] = servingNumber;
+
+            return { s, myLogs, myReturnedLogs, nonZeroSchedItems, typeInfo, servingNumber };
+        });
+
+        const formattedSchedules = preProcessedSchedules.map(({ s, myLogs, myReturnedLogs, nonZeroSchedItems, typeInfo, servingNumber }) => {
             const scheduledDateStr = s.scheduled_date; // YYYY-MM-DD
             // Cutoff is 8:00 PM IST on the scheduled_date
             // const cutoffTime = new Date(`${scheduledDateStr}T20:00:00+05:30`);
@@ -1200,7 +1324,6 @@ export const getUpcomingSelections = async (req, res) => {
             let finalSelections = (s.SeasonalSelections || []).map(sel => sel.toJSON());
 
             // Add or update from MissedLogs (carry overs)
-            const myLogs = missedLogs.filter(l => l.next_schedule_date === s.scheduled_date);
             myLogs.forEach(log => {
                 const existing = finalSelections.find(sel => sel.product_id === log.product_id);
                 if (existing) {
@@ -1223,7 +1346,6 @@ export const getUpcomingSelections = async (req, res) => {
             });
 
             // Add or update from ReturnedLogs (carry overs)
-            const myReturnedLogs = returnedLogs.filter(l => l.next_schedule_date === s.scheduled_date);
             myReturnedLogs.forEach(log => {
                 const existing = finalSelections.find(sel => sel.product_id === log.product_id);
                 if (existing) {
@@ -1244,16 +1366,6 @@ export const getUpcomingSelections = async (req, res) => {
                 }
             });
 
-            const nonZeroSchedItems = (s.DeliveryItems || []).filter(di => parseFloat(di.qty_gm || 0) > 0);
-            const onlyMissedInSchedule = nonZeroSchedItems.length > 0 && myLogs.length > 0 &&
-                nonZeroSchedItems.every(di => myLogs.some(ml => ml.product_id === di.product_id));
-
-            const typeInfo = getDeliveryTypeInfo(s, {
-                matchingMissedLogs: myLogs,
-                matchingReturnedLogs: myReturnedLogs,
-                onlyMissedItemsInSchedule: onlyMissedInSchedule
-            });
-
             // Ensure special deliveries (missing / return_item / return_order) expose their DeliveryItems in selections if not already added
             if (typeInfo.delivery_type !== 'regular' && nonZeroSchedItems.length > 0) {
                 nonZeroSchedItems.forEach(di => {
@@ -1272,8 +1384,16 @@ export const getUpcomingSelections = async (req, res) => {
             }
 
             const isMissing = typeInfo.is_missing_delivery;
-            const servingNumber = typeInfo.delivery_type === 'regular' ? ++regularServingCounter : null;
             const canEdit = !isMissing && isWindowOpen && !s.is_locked && s.status === 'pending';
+            const sourceMeta = buildSourceMeta({
+                schedule: s,
+                subSchedules: schedules,
+                missedLogs: myLogs,
+                returnedLogs: myReturnedLogs,
+                typeInfo,
+                regularNumberById
+            });
+
             return {
                 id: s.id,
                 serving_number: servingNumber,
@@ -1289,6 +1409,7 @@ export const getUpcomingSelections = async (req, res) => {
                 has_returned_items: typeInfo.has_returned_items,
                 delivery_type: typeInfo.delivery_type,
                 delivery_type_label: typeInfo.delivery_type_label,
+                ...sourceMeta,
                 lock_reason: isMissing ? "This delivery is for previously missed items and cannot be modified." : (!isWindowOpen ? "Selection window closed" : null),
                 cutoff_time: cutoffTime,
                 selections: finalSelections,
