@@ -374,6 +374,7 @@ export const getMySubscriptions = async (req, res) => {
                 delete obj.Package.margin_percent;
             }
             if (obj.Schedules) {
+                let regularSeq = 0;
                 obj.Schedules = obj.Schedules.map(sched => {
                     const nextMissed = userMissedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
                     const nextReturned = userReturnedLogs.filter(l => l.next_schedule_date === sched.scheduled_date);
@@ -388,8 +389,10 @@ export const getMySubscriptions = async (req, res) => {
                     });
 
                     const isLockedByType = typeInfo.is_missing_delivery || Boolean(sched.is_locked);
+                    const servingNumber = typeInfo.delivery_type === 'regular' ? ++regularSeq : null;
                     return {
                         ...sched,
+                        serving_number: servingNumber,
                         is_missing_delivery: typeInfo.is_missing_delivery,
                         is_returned_serving: typeInfo.is_returned_serving,
                         has_missing_items: typeInfo.has_missing_items,
@@ -1139,14 +1142,18 @@ export const getUpcomingSelections = async (req, res) => {
         }
         const seasonal_budget = per_service_amount - fixed_cost;
 
-        // Fetch pending, unlocked schedules
+        // Fetch upcoming/active schedules including missing & return carry-over deliveries
         const schedules = await DeliverySchedule.findAll({
             where: {
                 subscription_id: subscription.id,
-                // status: 'pending',
-                is_locked: false
+                [Op.or]: [
+                    { is_locked: false },
+                    { is_missing_delivery: true },
+                    { is_returned_serving: true },
+                    { delivery_type: { [Op.in]: ['missing_delivery', 'return_item', 'return_order'] } }
+                ]
             },
-            order: [['scheduled_date', 'ASC']],
+            order: [['scheduled_date', 'ASC'], ['id', 'ASC']],
             include: [
                 {
                     model: ScheduleSeasonalSelection,
@@ -1178,6 +1185,7 @@ export const getUpcomingSelections = async (req, res) => {
         });
 
         const now = new Date();
+        let regularServingCounter = 0;
         const formattedSchedules = schedules.map(s => {
             const scheduledDateStr = s.scheduled_date; // YYYY-MM-DD
             // Cutoff is 8:00 PM IST on the scheduled_date
@@ -1246,10 +1254,29 @@ export const getUpcomingSelections = async (req, res) => {
                 onlyMissedItemsInSchedule: onlyMissedInSchedule
             });
 
+            // Ensure special deliveries (missing / return_item / return_order) expose their DeliveryItems in selections if not already added
+            if (typeInfo.delivery_type !== 'regular' && nonZeroSchedItems.length > 0) {
+                nonZeroSchedItems.forEach(di => {
+                    const alreadyIn = finalSelections.some(sel => sel.product_id === di.product_id);
+                    if (!alreadyIn) {
+                        finalSelections.push({
+                            id: 'item_' + di.id,
+                            schedule_id: s.id,
+                            product_id: di.product_id,
+                            qty_gm: String(di.qty_gm),
+                            ...(typeInfo.is_missing_delivery ? { carried_over_qty: String(di.qty_gm) } : { returned_qty: String(di.qty_gm) }),
+                            Product: di.Product
+                        });
+                    }
+                });
+            }
+
             const isMissing = typeInfo.is_missing_delivery;
-            const canEdit = !isMissing && isWindowOpen && !s.is_locked;
+            const servingNumber = typeInfo.delivery_type === 'regular' ? ++regularServingCounter : null;
+            const canEdit = !isMissing && isWindowOpen && !s.is_locked && s.status === 'pending';
             return {
                 id: s.id,
+                serving_number: servingNumber,
                 scheduled_date: s.scheduled_date,
                 status: s.status,
                 actual_delivery_date: s.actual_delivery_date || null,
@@ -1264,7 +1291,14 @@ export const getUpcomingSelections = async (req, res) => {
                 delivery_type_label: typeInfo.delivery_type_label,
                 lock_reason: isMissing ? "This delivery is for previously missed items and cannot be modified." : (!isWindowOpen ? "Selection window closed" : null),
                 cutoff_time: cutoffTime,
-                selections: finalSelections
+                selections: finalSelections,
+                delivery_items: nonZeroSchedItems.map(di => ({
+                    id: di.id,
+                    product_id: di.product_id,
+                    qty_gm: parseFloat(di.qty_gm || 0),
+                    packed_qty: di.packed_qty !== null && di.packed_qty !== undefined ? parseFloat(di.packed_qty) : null,
+                    Product: di.Product
+                }))
             };
         });
 

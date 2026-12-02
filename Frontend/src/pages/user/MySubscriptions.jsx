@@ -1209,7 +1209,13 @@ export default function MySubscriptions() {
                           {/* Display selected items when not editing */}
                           {!isEditing && (
                             <div className="bg-white/50 rounded-xl p-3 border border-gray-200/50">
-                              <p className="text-[10px] text-gray-600 font-semibold uppercase tracking-wider mb-1.5">Tomorrow's picks / default preferences:</p>
+                              <p className="text-[10px] text-gray-600 font-semibold uppercase tracking-wider mb-1.5">
+                                {schedule.is_missing_delivery
+                                  ? "Missed Items To Be Delivered:"
+                                  : schedule.is_returned_serving
+                                  ? "Return Replacement Items:"
+                                  : "Tomorrow's picks / default preferences:"}
+                              </p>
                               {hasSelections ? (
                                 <div className="flex flex-wrap gap-1.5">
                                   {schedule.selections.map(sel => {
