@@ -24,8 +24,16 @@ export default function DeliveryHistory() {
   useEffect(() => {
     if (selectedSchedule) {
       const initial = {};
-      selectedSchedule.DeliveryItems?.filter(i => i.return_status === "none").forEach(item => {
-        initial[item.id] = { checked: true, return_qty: item.qty_gm };
+      selectedSchedule.DeliveryItems?.filter(i => {
+        const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+          ? parseFloat(i.delivered_qty)
+          : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+        return i.return_status === "none" && delQty > 0;
+      }).forEach(item => {
+        const delQty = item.delivered_qty !== undefined && item.delivered_qty !== null
+          ? parseFloat(item.delivered_qty)
+          : (item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm || 0));
+        initial[item.id] = { checked: true, return_qty: delQty };
       });
       setSelectedItems(initial);
       setReturnType("all");
@@ -41,10 +49,18 @@ export default function DeliveryHistory() {
 
     const itemsToReturn = [];
     if (returnType === "all") {
-      selectedSchedule.DeliveryItems?.filter(i => i.return_status === "none").forEach(item => {
+      selectedSchedule.DeliveryItems?.filter(i => {
+        const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+          ? parseFloat(i.delivered_qty)
+          : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+        return i.return_status === "none" && delQty > 0;
+      }).forEach(item => {
+        const delQty = item.delivered_qty !== undefined && item.delivered_qty !== null
+          ? parseFloat(item.delivered_qty)
+          : (item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm || 0));
         itemsToReturn.push({
           delivery_item_id: item.id,
-          return_qty: item.qty_gm
+          return_qty: delQty
         });
       });
     } else {
@@ -135,15 +151,33 @@ export default function DeliveryHistory() {
             <form onSubmit={handleReturnSubmit} className="space-y-4">
               {returnType === "all" ? (
                 <div className="bg-gray-100/30 border border-gray-200 p-3 rounded-xl space-y-1">
-                  <p className="text-xs text-gray-600 mb-2">The following items will be returned in full:</p>
-                  {selectedSchedule.DeliveryItems?.filter(i => i.return_status === "none").map(item => (
-                    <p key={item.id} className="text-gray-900 text-xs font-medium">• {item.Product?.name} ({item.qty_gm}{item.Product?.unit || 'g'})</p>
-                  ))}
+                  <p className="text-xs text-gray-600 mb-2">The following delivered items will be returned in full:</p>
+                  {selectedSchedule.DeliveryItems?.filter(i => {
+                    const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+                      ? parseFloat(i.delivered_qty)
+                      : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+                    return i.return_status === "none" && delQty > 0;
+                  }).map(item => {
+                    const delQty = item.delivered_qty !== undefined && item.delivered_qty !== null
+                      ? parseFloat(item.delivered_qty)
+                      : (item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm || 0));
+                    return (
+                      <p key={item.id} className="text-gray-900 text-xs font-medium">• {item.Product?.name} ({delQty}{item.Product?.unit || 'g'})</p>
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-                  {selectedSchedule.DeliveryItems?.filter(i => i.return_status === "none").map(item => {
-                    const info = selectedItems[item.id] || { checked: false, return_qty: item.qty_gm };
+                  {selectedSchedule.DeliveryItems?.filter(i => {
+                    const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+                      ? parseFloat(i.delivered_qty)
+                      : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+                    return i.return_status === "none" && delQty > 0;
+                  }).map(item => {
+                    const delQty = item.delivered_qty !== undefined && item.delivered_qty !== null
+                      ? parseFloat(item.delivered_qty)
+                      : (item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm || 0));
+                    const info = selectedItems[item.id] || { checked: false, return_qty: delQty };
                     return (
                       <div key={item.id} className="flex items-center justify-between gap-3 p-2.5 bg-gray-100/40 rounded-xl border border-gray-850">
                         <label className="flex items-center gap-3 cursor-pointer flex-1 min-w-0">
@@ -158,7 +192,7 @@ export default function DeliveryHistory() {
                           />
                           <div className="min-w-0">
                             <p className="text-gray-900 font-medium text-xs truncate">{item.Product?.name}</p>
-                            <p className="text-gray-500 text-[10px]">Delivered: {item.qty_gm}{item.Product?.unit || 'g'}</p>
+                            <p className="text-gray-500 text-[10px]">Delivered: {delQty}{item.Product?.unit || 'g'}</p>
                           </div>
                         </label>
                         {info.checked && (
@@ -166,7 +200,7 @@ export default function DeliveryHistory() {
                             <input
                               type="number"
                               min="1"
-                              max={item.qty_gm}
+                              max={delQty}
                               value={info.return_qty}
                               onChange={e => setSelectedItems({
                                 ...selectedItems,
@@ -226,9 +260,25 @@ export default function DeliveryHistory() {
         <div className="space-y-3">
           {history.map(sched => {
             const typeMeta = getDeliveryTypeMeta(sched);
+            const itemsList = (sched.DeliveryItems || []).filter(item => parseFloat(item.qty_gm || 0) > 0 || parseFloat(item.packed_qty || 0) > 0);
+            const deliveredList = itemsList.filter(i => {
+              const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+                ? parseFloat(i.delivered_qty)
+                : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+              return delQty > 0;
+            });
+            const missedList = itemsList.filter(i => {
+              const delQty = i.delivered_qty !== undefined && i.delivered_qty !== null
+                ? parseFloat(i.delivered_qty)
+                : (i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : parseFloat(i.qty_gm || 0));
+              return parseFloat(i.qty_gm || 0) > 0 && delQty <= 0;
+            });
+            const returnedCount = deliveredList.filter(i => i.return_status === 'approved' || i.return_status === 'requested').length;
+            const hasReturnable = deliveredList.some(i => i.return_status === "none");
+
             return (
-            <div key={sched.id} className="card">
-              <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+            <div key={sched.id} className="card space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="font-semibold text-gray-900">{sched.Subscription?.Package?.name}</p>
@@ -238,26 +288,57 @@ export default function DeliveryHistory() {
                   </div>
                   <p className="text-gray-600 text-sm">Delivered: {sched.actual_delivery_date || sched.scheduled_date}</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="badge badge-green">Delivered ✓</span>
-                  {sched.DeliveryItems?.some(i => i.return_status === "none") && (
-                    <button onClick={() => setSelectedSchedule(sched)} className="text-xs text-yellow-400 hover:text-yellow-300 font-medium">↩️ Return</button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] font-semibold bg-green-50 text-green-700 border border-green-200 px-2 py-0.5 rounded-full">
+                    ✅ {deliveredList.length} Delivered
+                  </span>
+                  {missedList.length > 0 && (
+                    <span className="text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200 px-2 py-0.5 rounded-full">
+                      ⚠️ {missedList.length} Not Delivered
+                    </span>
+                  )}
+                  {returnedCount > 0 && (
+                    <span className="text-[11px] font-semibold bg-orange-50 text-orange-700 border border-orange-200 px-2 py-0.5 rounded-full">
+                      ↩️ {returnedCount} Returned
+                    </span>
+                  )}
+                  {hasReturnable && (
+                    <button onClick={() => setSelectedSchedule(sched)} className="text-xs text-yellow-600 hover:text-yellow-700 font-semibold border border-yellow-300 bg-yellow-50 px-2.5 py-1 rounded-lg">↩️ Return</button>
                   )}
                 </div>
               </div>
-              {sched.DeliveryItems?.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {sched.DeliveryItems.filter(item => parseFloat(item.qty_gm || 0) > 0 || parseFloat(item.packed_qty || 0) > 0).map(item => {
-                    const deliveredQty = item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm);
-                    return (
-                    <div key={item.id} className="flex items-center gap-1.5">
-                      <span className={`text-xs px-2.5 py-1 rounded-lg border ${deliveredQty === 0 ? 'bg-red-50 text-red-700 border-red-200' : 'bg-gray-100 text-gray-700 border-gray-300'}`}>
-                        {item.Product?.name} ({deliveredQty === 0 ? `Missed - ${parseFloat(item.qty_gm)}${item.Product?.unit || 'g'}` : `${deliveredQty}${item.Product?.unit || 'g'}`})
+
+              {deliveredList.length > 0 && (
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-green-700 mb-1.5">Delivered Items ({deliveredList.length})</p>
+                  <div className="flex flex-wrap gap-2">
+                    {deliveredList.map(item => {
+                      const deliveredQty = item.delivered_qty !== undefined && item.delivered_qty !== null
+                        ? parseFloat(item.delivered_qty)
+                        : (item.packed_qty !== null && item.packed_qty !== undefined ? parseFloat(item.packed_qty) : parseFloat(item.qty_gm));
+                      return (
+                        <div key={item.id} className="flex items-center gap-1.5">
+                          <span className="bg-green-50 text-green-900 border border-green-200 text-xs px-2.5 py-1 rounded-lg font-medium">
+                            {item.Product?.name} ({deliveredQty}{item.Product?.unit || 'g'})
+                          </span>
+                          {returnStatusBadge(item.return_status)}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {missedList.length > 0 && (
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-red-600 mb-1.5">Not Delivered / Missed ({missedList.length})</p>
+                  <div className="flex flex-wrap gap-2">
+                    {missedList.map(item => (
+                      <span key={item.id} className="bg-red-50 text-red-700 border border-red-200 text-xs px-2.5 py-1 rounded-lg">
+                        {item.Product?.name} ({parseFloat(item.qty_gm)}{item.Product?.unit || 'g'} — Not Delivered)
                       </span>
-                      {returnStatusBadge(item.return_status)}
-                    </div>
-                  );
-                  })}
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

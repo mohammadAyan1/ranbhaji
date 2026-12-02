@@ -786,10 +786,18 @@ export const requestReturn = async (req, res) => {
                 return res.status(400).json({ success: false, message: `Return already requested/processed for item ${returnReq.delivery_item_id}` });
             }
 
-            const requestedQty = parseFloat(returnReq.return_qty);
-            if (isNaN(requestedQty) || requestedQty <= 0 || requestedQty > parseFloat(item.qty_gm)) {
+            const maxReturnableQty = item.packed_qty !== null && item.packed_qty !== undefined
+                ? parseFloat(item.packed_qty)
+                : parseFloat(item.qty_gm || 0);
+            if (maxReturnableQty <= 0) {
                 await t.rollback();
-                return res.status(400).json({ success: false, message: `Invalid return quantity for item ${returnReq.delivery_item_id}` });
+                return res.status(400).json({ success: false, message: `Item ${returnReq.delivery_item_id} was not delivered (missed) and cannot be returned` });
+            }
+
+            const requestedQty = parseFloat(returnReq.return_qty);
+            if (isNaN(requestedQty) || requestedQty <= 0 || requestedQty > maxReturnableQty) {
+                await t.rollback();
+                return res.status(400).json({ success: false, message: `Invalid return quantity for item ${returnReq.delivery_item_id} (Max: ${maxReturnableQty})` });
             }
 
             await item.update({
@@ -1026,11 +1034,62 @@ export const getDeliveryHistory = async (req, res) => {
             obj.delivery_type_label = typeInfo.delivery_type_label;
             obj.is_missing_delivery = typeInfo.is_missing_delivery;
             obj.is_returned_serving = typeInfo.is_returned_serving;
-            obj.DeliveryItems = (obj.DeliveryItems || []).filter(i => {
-                const qty = parseFloat(i.qty_gm || 0);
-                const packed = i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : qty;
-                return qty > 0 || packed > 0;
-            });
+
+            const enrichedItems = (obj.DeliveryItems || [])
+                .filter(i => {
+                    const orderedQty = parseFloat(i.qty_gm || 0);
+                    const deliveredQty = i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : orderedQty;
+                    return orderedQty > 0 || deliveredQty > 0;
+                })
+                .map(i => {
+                    const orderedQty = parseFloat(i.qty_gm || 0);
+                    const actualDeliveredQty = i.packed_qty !== null && i.packed_qty !== undefined ? parseFloat(i.packed_qty) : orderedQty;
+                    const isMissed = orderedQty > 0 && actualDeliveredQty <= 0;
+                    const isDelivered = actualDeliveredQty > 0;
+                    const isReturned = isDelivered && (i.return_status === 'approved' || i.return_status === 'requested');
+
+                    let itemDeliveryStatus = 'delivered';
+                    let itemDeliveryStatusLabel = 'Delivered';
+                    if (isMissed) {
+                        itemDeliveryStatus = 'not_delivered';
+                        itemDeliveryStatusLabel = 'Not Delivered (Missed)';
+                    } else if (i.return_status === 'approved') {
+                        itemDeliveryStatus = 'returned';
+                        itemDeliveryStatusLabel = 'Returned';
+                    } else if (i.return_status === 'requested') {
+                        itemDeliveryStatus = 'return_requested';
+                        itemDeliveryStatusLabel = 'Return Requested';
+                    }
+
+                    return {
+                        ...i,
+                        ordered_qty: orderedQty,
+                        delivered_qty: actualDeliveredQty,
+                        is_delivered: isDelivered,
+                        is_missed: isMissed,
+                        is_returned: isReturned,
+                        can_return: isDelivered && i.return_status === 'none',
+                        item_delivery_status: itemDeliveryStatus,
+                        item_delivery_status_label: itemDeliveryStatusLabel
+                    };
+                });
+
+            const deliveredItems = enrichedItems.filter(i => i.is_delivered);
+            const missedItems = enrichedItems.filter(i => i.is_missed);
+            const returnedItems = enrichedItems.filter(i => i.is_returned);
+
+            obj.DeliveryItems = enrichedItems;
+            obj.delivered_items = deliveredItems;
+            obj.missed_items = missedItems;
+            obj.returned_items = returnedItems;
+            obj.summary = {
+                total_items: enrichedItems.length,
+                delivered_count: deliveredItems.length,
+                missed_count: missedItems.length,
+                returned_count: returnedItems.length,
+                net_kept_count: Math.max(0, deliveredItems.length - returnedItems.length)
+            };
+
             return obj;
         });
 
