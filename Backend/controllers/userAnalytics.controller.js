@@ -69,9 +69,9 @@ export const updateUserStatus = async (req, res) => {
                 where: { status: 'active', is_deleted: false },
                 attributes: ['id']
             });
-            for (const b of activeBatches) {
-                syncBatchDemand(b.id, { force: true }).catch(err => console.error("Auto syncBatchDemand error:", err));
-            }
+            await Promise.all(activeBatches.map(b =>
+                syncBatchDemand(b.id, { force: true, emitSocket: true }).catch(err => console.error("Auto syncBatchDemand error:", err))
+            ));
             if (req.app && req.app.get('io')) {
                 req.app.get('io').emit('demand:update', { timestamp: new Date() });
                 req.app.get('io').emit('production:update', { timestamp: new Date() });

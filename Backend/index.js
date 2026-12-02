@@ -47,6 +47,7 @@ import heroSectionRoutes from "./routes/heroSection.route.js";
 // Utilities
 import { startCronJobs } from "./utils/cronJobs.js";
 import { seedDatabase } from "./utils/seed.js";
+import { setupSocketHandlers } from "./utils/socketEvents.js";
 
 
 import notificationRouter from "./routes/notification/notificationRoutes.js";
@@ -69,6 +70,7 @@ export const io = new Server(httpServer, {
 
 // Make io accessible in routes
 app.set('io', io);
+setupSocketHandlers(io);
 
 // Middleware
 app.use(express.json());
@@ -171,6 +173,20 @@ const ensureDBSchema = async () => {
             await sequelize.query("ALTER TABLE products ADD COLUMN closing_stock_usable_percentage DECIMAL(5,2) DEFAULT 100");
         }
         console.log("[DB Auto-Migrate] Products table schema verified.");
+
+        const [twaCols] = await sequelize.query("SHOW COLUMNS FROM task_worker_assignments");
+        const twaColNames = twaCols.map(c => c.Field);
+        if (!twaColNames.includes('started_at')) {
+            console.log("[DB Auto-Migrate] Adding missing column: started_at to task_worker_assignments");
+            await sequelize.query("ALTER TABLE task_worker_assignments ADD COLUMN started_at DATETIME NULL");
+            await sequelize.query(`
+                UPDATE task_worker_assignments twa
+                JOIN batch_product_tasks bpt ON bpt.id = twa.task_id
+                SET twa.started_at = twa.joined_at
+                WHERE bpt.status IN ('RUNNING', 'PAUSED', 'ALARM', 'DONE') AND twa.started_at IS NULL
+            `);
+            console.log("[DB Auto-Migrate] Backfilled started_at on task_worker_assignments.");
+        }
     } catch (err) {
         console.error("[DB Auto-Migrate Warning]", err.message);
     }

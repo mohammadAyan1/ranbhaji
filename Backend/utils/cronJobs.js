@@ -9,6 +9,7 @@ import {
 } from "../models/index.js";
 import { generateWaterDeliveryDates, generateDeliveryDates } from "./scheduleEngine.js";
 import { sendPurchaseDemandEmails } from "./mailer.js";
+import { emitWorkerAlarm, emitTimerTicks, setSocketIo } from "./socketEvents.js";
 
 let ioInstance = null;
 
@@ -762,9 +763,9 @@ const checkBatchProductTaskAlarms = async () => {
             raw: true // Get plain objects to access the raw DB string value
         });
 
+        const liveTimersToEmit = [];
+
         for (const task of activeTasks) {
-            // Guard: tasks with 0 duration should not trigger alarm via cron
-            if (!task.remaining_seconds || task.remaining_seconds <= 0) continue;
             if (!task.started_at) continue;
 
             // Force UTC parse: if started_at string lacks timezone info, append Z to treat as UTC
@@ -783,25 +784,36 @@ const checkBatchProductTaskAlarms = async () => {
                 elapsed += 19800; // Add 5.5 hours
             }
 
-            console.log(`[CRON ALARM] Task ${task.id} (${task.stage}): started_at raw=${task.started_at}, parsed=${startedAt.toISOString()}, now=${now.toISOString()}, elapsed=${elapsed}s, remaining_seconds=${task.remaining_seconds}`);
-
             // If somehow elapsed is still negative (e.g. minor clock drift), treat as 0
             const safeElapsed = elapsed > 0 ? elapsed : 0;
-            const remaining = task.remaining_seconds - safeElapsed;
+            const rawRem = Number(task.remaining_seconds || 0);
+            const remaining = Math.max(0, rawRem - safeElapsed);
+
+            liveTimersToEmit.push({
+                id: task.id,
+                batch_id: task.batch_id,
+                product_id: task.product_id,
+                stage: task.stage,
+                status: task.status,
+                remaining_seconds: remaining,
+                duration_seconds: task.duration_seconds
+            });
+
+            // Guard: tasks with 0 initial duration should not auto-trigger alarm
+            if (rawRem <= 0) continue;
 
             if (remaining <= 0) {
                 // Only background tasks (SOAKING or machine DRYING) should transition status to ALARM!
                 const isBackground = task.stage === 'SOAKING' || (task.stage === 'DRYING' && (!task.drying_mode || task.drying_mode === 'machine'));
 
                 if (isBackground) {
-                    await sequelize.models.BatchProductTask.update(
+                    const [updatedCount] = await sequelize.models.BatchProductTask.update(
                         { status: 'ALARM', remaining_seconds: 0, alarm_fired_at: now },
                         { where: { id: task.id, status: 'RUNNING' } } // Only update if still RUNNING (prevent double-fire)
                     );
-                    console.log(`[CRON ALARM] Background Task ${task.id} (${task.stage}) marked as ALARM`);
-
-                    if (ioInstance) {
-                        ioInstance.emit('worker:alarm', { task_id: task.id, stage: task.stage, batch_id: task.batch_id });
+                    if (updatedCount > 0) {
+                        console.log(`[CRON ALARM] Background Task ${task.id} (${task.stage}) marked as ALARM`);
+                        await emitWorkerAlarm(task.id);
                     }
                 } else {
                     // Manual/hands-on tasks (WEIGHING, CUTTING, manual DRYING, BUCKET_ARRANGE):
@@ -814,6 +826,10 @@ const checkBatchProductTaskAlarms = async () => {
                     }
                 }
             }
+        }
+
+        if (liveTimersToEmit.length > 0) {
+            emitTimerTicks(liveTimersToEmit);
         }
 
         // 1. Self-healing: if any manual task (WEIGHING, CUTTING, manual DRYING, BUCKET_ARRANGE) was wrongly marked as ALARM,
@@ -859,11 +875,12 @@ const checkBatchProductTaskAlarms = async () => {
 // Schedule daily at 8 PM
 export const startCronJobs = (io) => {
     ioInstance = io;
+    setSocketIo(io);
     setInterval(checkUnattendedStages, 30000); // run every 30s
     console.log("[CRON] Scheduled Unattended Stages Check every 30s");
 
-    setInterval(checkBatchProductTaskAlarms, 5000); // run every 5s
-    console.log("[CRON] Scheduled BatchProductTask Alarms Check every 5s");
+    setInterval(checkBatchProductTaskAlarms, 1000); // run every 1s for live socket timer ticks & exact alarms
+    console.log("[CRON] Scheduled BatchProductTask Live Timer & Alarms Check every 1s");
 
     cron.schedule("0 20 * * *", runNightlyJob, {
         scheduled: true,

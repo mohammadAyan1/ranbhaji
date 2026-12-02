@@ -797,6 +797,7 @@ const TaskWorkerAssignment = sequelize.define('TaskWorkerAssignment', {
   task_id: { type: DataTypes.INTEGER, allowNull: false },
   worker_id: { type: DataTypes.INTEGER, allowNull: false },
   joined_at: { type: DataTypes.DATE, allowNull: false },
+  started_at: { type: DataTypes.DATE, allowNull: true },
   left_at: { type: DataTypes.DATE, allowNull: true }
 }, {
   tableName: 'task_worker_assignments',

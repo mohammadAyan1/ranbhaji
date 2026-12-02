@@ -3,7 +3,8 @@ import path from "path";
 import { Op } from "sequelize";
 import { Product, PurchaseLog, RetailOrder, RetailOrderItem, DeliverySchedule, Subscription, SubscriptionItem, WaterSubscription, DeliveryItem, ScheduleSeasonalSelection, sequelize, ProductionBatch, Batch, User } from '../models/index.js';
 import { invalidateBatchDemandCache } from './batch.controller.js';
-import { syncBatchDemand, invalidateBatchDemandSync } from './workerTask.controller.js';
+import { syncBatchDemand, invalidateBatchDemandSync, getFormattedBatchDemand } from './workerTask.controller.js';
+import { emitBatchUpdated } from '../utils/socketEvents.js';
 
 // POST /api/products  (admin)
 export const createProduct = async (req, res) => {
@@ -326,7 +327,7 @@ export const createPurchase = async (req, res) => {
 
         await t.commit();
 
-        // Invalidate demand cache & immediately sync demand for active batches
+        // Invalidate demand cache & immediately await demand sync for active batches BEFORE notifying sockets
         try {
             invalidateBatchDemandCache();
             invalidateBatchDemandSync();
@@ -334,9 +335,11 @@ export const createPurchase = async (req, res) => {
                 where: { status: 'active', is_deleted: false },
                 attributes: ['id']
             });
-            for (const b of activeBatches) {
-                syncBatchDemand(b.id, { force: true }).catch(err => console.error("Auto syncBatchDemand error:", err));
-            }
+            await Promise.all(activeBatches.map(async (b) => {
+                await syncBatchDemand(b.id, { force: true });
+                const demand = await getFormattedBatchDemand(b.id);
+                emitBatchUpdated({ batchId: b.id, reason: 'purchase_recorded', demand });
+            }));
         } catch (syncErr) {
             console.error("Demand cache/sync error on recordPurchase:", syncErr);
         }

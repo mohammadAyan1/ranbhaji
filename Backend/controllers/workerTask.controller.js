@@ -9,6 +9,14 @@ import {
     calculateCuttingDuration, calculateDryingDuration, recalculateDryingDuration, recalculateRemainingTime, calculateElapsedRealSeconds
 } from '../utils/taskMath.js';
 import { computeBatchDemandHelper, invalidateBatchDemandCache } from './batch.controller.js';
+import {
+    emitTaskUpdate,
+    emitWorkerAlarm,
+    emitCompletionPrompt,
+    emitCompletionCancelled,
+    emitCompletionRejected,
+    emitBatchUpdated
+} from '../utils/socketEvents.js';
 
 // Get available batches for today
 export const getTodayBatches = async (req, res) => {
@@ -54,26 +62,38 @@ const leaveTaskHelper = async (workerId) => {
             continue; // Keep doing background tasks
         }
 
+        if (!assignment.started_at) {
+            // Worker was assigned as helper or unstarted; leaving does NOT affect active workers' timer
+            assignment.left_at = new Date();
+            await assignment.save();
+            continue;
+        }
+
         if (['RUNNING', 'PAUSED'].includes(task.status)) {
-            const activeAssignments = await TaskWorkerAssignment.findAll({ where: { task_id: task.id, left_at: null } });
-            const oldWorkerCount = activeAssignments.length;
-            const newWorkerCount = oldWorkerCount - 1;
+            const activeStartedAssignments = await TaskWorkerAssignment.findAll({
+                where: { task_id: task.id, left_at: null, started_at: { [Op.ne]: null } }
+            });
+            const oldWorkerCount = activeStartedAssignments.length;
+            const newWorkerCount = Math.max(0, oldWorkerCount - 1);
 
             assignment.left_at = new Date();
             await assignment.save();
 
-            // Recalculate time if it was running or not started and there's a change in worker count
-            if (['RUNNING', 'PAUSED', 'NOT_STARTED'].includes(task.status)) {
+            // Recalculate time if active started worker count changed
+            if (oldWorkerCount > 0) {
                 let currentRemaining = task.remaining_seconds;
-                if (task.status === 'RUNNING' && oldWorkerCount > 0) {
+                if (task.status === 'RUNNING') {
                     const elapsedRealSeconds = calculateElapsedRealSeconds(task.started_at);
-                    const effectiveElapsed = elapsedRealSeconds * oldWorkerCount;
-                    currentRemaining = task.remaining_seconds - Math.floor(effectiveElapsed / oldWorkerCount);
-                    if (currentRemaining < 0) currentRemaining = 0;
+                    currentRemaining = Math.max(0, task.remaining_seconds - elapsedRealSeconds);
                     task.started_at = new Date(); // reset start time for the new speed
                 }
                 task.remaining_seconds = recalculateRemainingTime(currentRemaining, oldWorkerCount, newWorkerCount);
+                if (newWorkerCount === 0 && task.status === 'RUNNING') {
+                    task.status = 'PAUSED';
+                    task.paused_at = new Date();
+                }
                 await task.save();
+                await emitTaskUpdate({ task, action: 'paused', actorWorkerId: workerId });
             }
         } else {
             // Just leave if it's NOT_STARTED
@@ -85,7 +105,7 @@ const leaveTaskHelper = async (workerId) => {
 
 // Helper: Check for conflicting hands-on tasks for a worker
 const checkForConflictingHandsOnTasks = async (workerId, excludeTaskId = null) => {
-    const whereClause = { worker_id: workerId, left_at: null };
+    const whereClause = { worker_id: workerId, left_at: null, started_at: { [Op.ne]: null } };
     if (excludeTaskId) {
         whereClause.task_id = { [Op.ne]: excludeTaskId };
     }
@@ -129,22 +149,48 @@ export const invalidateBatchDemandSync = (batchId = null) => {
     }
 };
 
+export const getFormattedBatchDemand = async (batchId) => {
+    let demands = await BatchProductDemand.findAll({
+        where: { batch_id: batchId },
+        include: [{ model: Product, attributes: ['id', 'name', 'hindi_name'] }]
+    });
+
+    // Filter out 'Alkaline' products from worker dashboard
+    demands = demands.filter(d => d.Product && !d.Product.name.toLowerCase().includes('alkaline'));
+
+    const aggregated = {};
+    for (const d of demands) {
+        if (!aggregated[d.product_id]) {
+            aggregated[d.product_id] = {
+                productId: d.product_id,
+                productName: d.Product ? d.Product.name : 'Unknown',
+                productHindiName: d.Product ? d.Product.hindi_name : '',
+                quantity: 0
+            };
+        }
+        aggregated[d.product_id].quantity = Math.max(aggregated[d.product_id].quantity, parseFloat(d.quantity_grams));
+    }
+    return Object.values(aggregated);
+};
+
 export const syncBatchDemand = async (batchId, options = {}) => {
     const numBatchId = parseInt(batchId);
-    // Fast path: if not forced and synced within last 90s, skip entirely
+    const latestPurchaseId = (await PurchaseLog.max('id')) || 0;
+
+    // Fast path: only skip if not forced, synced recently, AND no new PurchaseLog was added
     if (!options.force && batchDemandSyncTimestamps.has(numBatchId)) {
-        const lastSync = batchDemandSyncTimestamps.get(numBatchId);
-        if (Date.now() - lastSync < BATCH_SYNC_TTL) {
+        const cached = batchDemandSyncTimestamps.get(numBatchId);
+        if (cached && cached.purchaseId === latestPurchaseId && (Date.now() - cached.ts < BATCH_SYNC_TTL)) {
             return;
         }
     }
 
     await syncMutex.lock();
     try {
-        // Double-check after acquiring lock
+        const latestPurchaseIdLocked = (await PurchaseLog.max('id')) || 0;
         if (!options.force && batchDemandSyncTimestamps.has(numBatchId)) {
-            const lastSync = batchDemandSyncTimestamps.get(numBatchId);
-            if (Date.now() - lastSync < BATCH_SYNC_TTL) {
+            const cached = batchDemandSyncTimestamps.get(numBatchId);
+            if (cached && cached.purchaseId === latestPurchaseIdLocked && (Date.now() - cached.ts < BATCH_SYNC_TTL)) {
                 return;
             }
         }
@@ -210,11 +256,31 @@ export const syncBatchDemand = async (batchId, options = {}) => {
             }
         }
 
-        // Fast atomic bulk replace in 1 DB operation instead of 25 sequential creates
-        await BatchProductDemand.destroy({ where: { batch_id: batchId } });
-        if (demandsToCreate.length > 0) {
-            await BatchProductDemand.bulkCreate(demandsToCreate);
+        // Only replace DB rows if demand actually changed (avoids unnecessary delete+insert churn)
+        const existingDemandRows = await BatchProductDemand.findAll({
+            where: { batch_id: batchId },
+            attributes: ['product_id', 'quantity_grams'],
+            raw: true
+        });
+        const existingSig = existingDemandRows
+            .map(r => `${r.product_id}:${parseFloat(r.quantity_grams)}`)
+            .sort()
+            .join('|');
+        const nextSig = demandsToCreate
+            .map(r => `${r.product_id}:${parseFloat(r.quantity_grams)}`)
+            .sort()
+            .join('|');
 
+        const demandChanged = existingSig !== nextSig;
+        if (demandChanged) {
+            await BatchProductDemand.destroy({ where: { batch_id: batchId } });
+            if (demandsToCreate.length > 0) {
+                await BatchProductDemand.bulkCreate(demandsToCreate);
+            }
+        }
+
+        let createdNewWeighing = false;
+        if (demandsToCreate.length > 0) {
             // PRE-CREATE WEIGHING TASKS for all demanded non-water products!
             // When admin submits purchase log, WEIGHING tasks become INSTANTLY ready for workers without delay
             try {
@@ -248,13 +314,24 @@ export const syncBatchDemand = async (batchId, options = {}) => {
 
                 if (weighingTasksToCreate.length > 0) {
                     await BatchProductTask.bulkCreate(weighingTasksToCreate);
+                    createdNewWeighing = true;
                 }
             } catch (taskErr) {
                 console.error("Pre-create WEIGHING tasks error in syncBatchDemand:", taskErr);
             }
         }
 
-        batchDemandSyncTimestamps.set(numBatchId, Date.now());
+        batchDemandSyncTimestamps.set(numBatchId, {
+            ts: Date.now(),
+            purchaseId: latestPurchaseIdLocked
+        });
+
+        // Push demand via socket ONLY when called from an explicit mutation (emitSocket: true)
+        // or when new demand/weighing rows were actually created, preventing GET->socket->GET loops!
+        if (options.emitSocket && (demandChanged || createdNewWeighing)) {
+            const demand = await getFormattedBatchDemand(numBatchId);
+            emitBatchUpdated({ batchId: numBatchId, reason: 'demand_sync', demand });
+        }
     } finally {
         syncMutex.unlock();
     }
@@ -267,29 +344,9 @@ export const getBatchDemand = async (req, res) => {
         const { batchId } = req.params;
 
         await syncBatchDemand(batchId);
+        const demand = await getFormattedBatchDemand(batchId);
 
-        let demands = await BatchProductDemand.findAll({
-            where: { batch_id: batchId },
-            include: [{ model: Product, attributes: ['id', 'name', 'hindi_name'] }]
-        });
-
-        // Filter out 'Alkaline' products from worker dashboard
-        demands = demands.filter(d => d.Product && !d.Product.name.toLowerCase().includes('alkaline'));
-
-        const aggregated = {};
-        for (const d of demands) {
-            if (!aggregated[d.product_id]) {
-                aggregated[d.product_id] = {
-                    productId: d.product_id,
-                    productName: d.Product ? d.Product.name : 'Unknown',
-                    productHindiName: d.Product ? d.Product.hindi_name : '',
-                    quantity: 0
-                };
-            }
-            aggregated[d.product_id].quantity = Math.max(aggregated[d.product_id].quantity, parseFloat(d.quantity_grams));
-        }
-
-        res.status(200).json({ success: true, demand: Object.values(aggregated) });
+        res.status(200).json({ success: true, demand });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -377,7 +434,7 @@ export const getMyActiveTasks = async (req, res) => {
                 {
                     model: TaskWorkerAssignment,
                     as: 'worker_assignments',
-                    where: { worker_id: workerId, left_at: null },
+                    where: { worker_id: workerId, left_at: null, started_at: { [Op.ne]: null } },
                     required: true
                 }
             ]
@@ -415,6 +472,21 @@ export const assignNextTask = async (req, res) => {
             const name = (d.Product.name || '').toLowerCase();
             return cat !== 'water' && !name.includes('water') && !name.includes('alkaline');
         });
+
+        if (!demands.length) {
+            // Force a fresh demand sync if empty, in case purchase was logged right before pressing button
+            await syncBatchDemand(batchId, { force: true });
+            demands = await BatchProductDemand.findAll({
+                where: { batch_id: batchId },
+                include: [{ model: Product }]
+            });
+            demands = demands.filter(d => {
+                if (!d.Product) return false;
+                const cat = (d.Product.category || '').toLowerCase();
+                const name = (d.Product.name || '').toLowerCase();
+                return cat !== 'water' && !name.includes('water') && !name.includes('alkaline');
+            });
+        }
 
         if (!demands.length) {
             return res.status(200).json({ success: true, task: null, message: "No demand for this batch" });
@@ -484,6 +556,8 @@ export const assignNextTask = async (req, res) => {
 
             if (isHandsOn) {
                 const existing = await TaskWorkerAssignment.findOne({ where: { task_id: taskToReturn.id, worker_id: workerId, left_at: null } });
+                let workerStarted = Boolean(existing?.started_at);
+
                 if (!existing) {
                     const activeAssignments = await TaskWorkerAssignment.findAll({ where: { task_id: taskToReturn.id, left_at: null } });
 
@@ -493,33 +567,45 @@ export const assignNextTask = async (req, res) => {
                         return res.status(200).json({ success: true, task: null, action: 'IDLE' });
                     }
 
-                    const oldWorkerCount = activeAssignments.length;
-                    const newWorkerCount = oldWorkerCount + 1;
-
-                    await TaskWorkerAssignment.create({ task_id: taskToReturn.id, worker_id: workerId, joined_at: new Date() });
-
-                    // Recalculate time ONLY if allowsMultiple (e.g. CUTTING, manual DRYING)
-                    if (allowsMultiple && ['RUNNING', 'PAUSED'].includes(taskToReturn.status) && oldWorkerCount > 0) {
-                        const now = new Date();
-                        const elapsedRealSeconds = Math.floor((now.getTime() - new Date(taskToReturn.started_at).getTime()) / 1000);
-                        const effectiveElapsed = elapsedRealSeconds * oldWorkerCount;
-                        let currentRemaining = taskToReturn.remaining_seconds - Math.floor(effectiveElapsed / oldWorkerCount);
-                        if (currentRemaining < 0) currentRemaining = 0;
-                        taskToReturn.started_at = new Date();
-                        taskToReturn.remaining_seconds = recalculateRemainingTime(currentRemaining, oldWorkerCount, newWorkerCount);
-                        await taskToReturn.save();
-                    }
+                    // Assign helper/worker with started_at = null; NEVER halve/recalculate time until helper clicks Start!
+                    await TaskWorkerAssignment.create({
+                        task_id: taskToReturn.id,
+                        worker_id: workerId,
+                        joined_at: new Date(),
+                        started_at: null
+                    });
+                    workerStarted = false;
                 }
+
+                const resolvedAction = (allowsMultiple && ['RUNNING', 'PAUSED'].includes(taskToReturn.status) && !workerStarted)
+                    ? 'JOIN_TASK'
+                    : action;
+
+                return res.status(200).json({
+                    success: true,
+                    task: taskToReturn,
+                    action: resolvedAction,
+                    worker_started: workerStarted
+                });
             } else if (['SOAKING', 'DRYING'].includes(taskToReturn.stage)) {
                 // Background stage (machine drying / soaking) -> Strictly single worker!
+                let workerStarted = false;
                 if (taskToReturn.status === 'NOT_STARTED') {
                     const existing = await TaskWorkerAssignment.findOne({ where: { task_id: taskToReturn.id, worker_id: workerId, left_at: null } });
                     if (!existing) {
-                        await TaskWorkerAssignment.create({ task_id: taskToReturn.id, worker_id: workerId, joined_at: new Date() });
+                        await TaskWorkerAssignment.create({
+                            task_id: taskToReturn.id,
+                            worker_id: workerId,
+                            joined_at: new Date(),
+                            started_at: null
+                        });
+                    } else {
+                        workerStarted = Boolean(existing.started_at);
                     }
                 }
+                return res.status(200).json({ success: true, task: taskToReturn, action, worker_started: workerStarted });
             }
-            return res.status(200).json({ success: true, task: taskToReturn, action });
+            return res.status(200).json({ success: true, task: taskToReturn, action, worker_started: taskToReturn.status === 'RUNNING' });
         };
 
         // Check for any missing DRYING tasks for products that completed CUTTING
@@ -858,8 +944,9 @@ export const startTaskStage = async (req, res) => {
         }
 
         if (task.status === 'NOT_STARTED') {
+            const now = new Date();
             task.status = 'RUNNING';
-            task.started_at = new Date();
+            task.started_at = now;
             if (task.stage === 'DRYING' && req.body.drying_mode) {
                 task.drying_mode = req.body.drying_mode;
                 if (['piece', 'gram'].includes(req.body.drying_mode)) {
@@ -870,20 +957,79 @@ export const startTaskStage = async (req, res) => {
             }
             await task.save();
 
-            // Assign worker to this task if not already (for all stages so we know who initiated background tasks)
-            // Also close any unstarted assignment by another worker
+            // Close any unstarted assignment by another worker
             await TaskWorkerAssignment.update(
-                { left_at: new Date() },
+                { left_at: now },
                 { where: { task_id: taskId, left_at: null, worker_id: { [Op.ne]: workerId } } }
             );
 
             const existing = await TaskWorkerAssignment.findOne({ where: { task_id: taskId, worker_id: workerId, left_at: null } });
             if (!existing) {
-                await TaskWorkerAssignment.create({ task_id: taskId, worker_id: workerId, joined_at: new Date() });
+                await TaskWorkerAssignment.create({ task_id: taskId, worker_id: workerId, joined_at: now, started_at: now });
+            } else if (!existing.started_at) {
+                existing.started_at = now;
+                await existing.save();
             }
+
+            await emitTaskUpdate({ task, action: 'started', actorWorkerId: workerId });
+            return res.status(200).json({ success: true, task, worker_started: true });
         }
 
-        res.status(200).json({ success: true, task });
+        // Case B: Task is already RUNNING or PAUSED and allowsMultiple (Helper clicking Start!)
+        if (allowsMultiple && ['RUNNING', 'PAUSED'].includes(task.status)) {
+            const now = new Date();
+            const existing = await TaskWorkerAssignment.findOne({
+                where: { task_id: taskId, worker_id: workerId, left_at: null }
+            });
+
+            if (existing && existing.started_at) {
+                // Already started by this worker
+                return res.status(200).json({ success: true, task, worker_started: true });
+            }
+
+            const startedOthers = await TaskWorkerAssignment.findAll({
+                where: {
+                    task_id: taskId,
+                    worker_id: { [Op.ne]: workerId },
+                    left_at: null,
+                    started_at: { [Op.ne]: null }
+                }
+            });
+            const oldWorkerCount = startedOthers.length;
+            const newWorkerCount = oldWorkerCount + 1;
+
+            if (!existing) {
+                await TaskWorkerAssignment.create({ task_id: taskId, worker_id: workerId, joined_at: now, started_at: now });
+            } else {
+                existing.started_at = now;
+                await existing.save();
+            }
+
+            if (oldWorkerCount > 0) {
+                let currentRemaining = Number(task.remaining_seconds || 0);
+                if (task.status === 'RUNNING') {
+                    const elapsedRealSeconds = calculateElapsedRealSeconds(task.started_at);
+                    currentRemaining = Math.max(0, currentRemaining - elapsedRealSeconds);
+                } else {
+                    task.status = 'RUNNING';
+                    task.paused_at = null;
+                }
+                task.started_at = now;
+                task.remaining_seconds = recalculateRemainingTime(currentRemaining, oldWorkerCount, newWorkerCount);
+                await task.save();
+            } else {
+                task.status = 'RUNNING';
+                task.started_at = now;
+                task.paused_at = null;
+                await task.save();
+            }
+
+            await emitTaskUpdate({ task, action: 'joined', actorWorkerId: workerId });
+            return res.status(200).json({ success: true, task, worker_started: true });
+        }
+
+        await emitTaskUpdate({ task, action: 'started', actorWorkerId: workerId });
+        res.status(200).json({ success: true, task, worker_started: true });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -894,6 +1040,12 @@ export const handleStageCompletion = async (task) => {
     if (task.status === 'DONE') {
         return { task, nextTask: null };
     }
+
+    const activeAssignmentsBeforeDone = await TaskWorkerAssignment.findAll({
+        where: { task_id: task.id, left_at: null },
+        attributes: ['worker_id']
+    });
+    const completedWorkerIds = [...new Set(activeAssignmentsBeforeDone.map(a => a.worker_id).filter(Boolean))];
 
     task.status = 'DONE';
     task.completed_at = new Date();
@@ -969,6 +1121,7 @@ export const handleStageCompletion = async (task) => {
             }
         }
     }
+    await emitTaskUpdate({ task, nextTask, action: 'completed', workerIds: completedWorkerIds });
     return { task, nextTask };
 };
 
@@ -989,18 +1142,25 @@ export const pauseTask = async (req, res) => {
             return res.status(400).json({ success: false, message: "Worker not assigned to this task" });
         }
 
-        const activeAssignments = await TaskWorkerAssignment.findAll({ where: { task_id: taskId, left_at: null } });
-        const oldWorkerCount = activeAssignments.length;
-        const newWorkerCount = oldWorkerCount - 1;
+        const activeStartedAssignments = await TaskWorkerAssignment.findAll({
+            where: { task_id: taskId, left_at: null, started_at: { [Op.ne]: null } }
+        });
+        const workerIdsBeforePause = activeStartedAssignments.map(a => a.worker_id);
+
+        if (!assignment.started_at) {
+            assignment.left_at = new Date();
+            await assignment.save();
+            return res.status(200).json({ success: true, task });
+        }
+
+        const oldWorkerCount = activeStartedAssignments.length;
+        const newWorkerCount = Math.max(0, oldWorkerCount - 1);
 
         assignment.left_at = new Date();
         await assignment.save();
 
         const elapsedRealSeconds = calculateElapsedRealSeconds(task.started_at);
-        const effectiveElapsed = elapsedRealSeconds * oldWorkerCount;
-
-        let currentRemaining = task.remaining_seconds - (oldWorkerCount > 0 ? Math.floor(effectiveElapsed / oldWorkerCount) : 0);
-        if (currentRemaining < 0) currentRemaining = 0;
+        const currentRemaining = Math.max(0, task.remaining_seconds - elapsedRealSeconds);
 
         task.remaining_seconds = recalculateRemainingTime(currentRemaining, oldWorkerCount, newWorkerCount);
 
@@ -1013,6 +1173,8 @@ export const pauseTask = async (req, res) => {
 
         await task.save();
 
+        await emitTaskUpdate({ task, action: 'paused', workerIds: workerIdsBeforePause, actorWorkerId: workerId });
+
         res.status(200).json({ success: true, task });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -1023,13 +1185,24 @@ export const pauseTask = async (req, res) => {
 export const resumeTask = async (req, res) => {
     try {
         const { taskId } = req.params;
+        const workerId = req.user?.id;
         const task = await BatchProductTask.findByPk(taskId);
         if (!task || task.status !== 'PAUSED') return res.status(400).json({ success: false, message: "Task not paused" });
 
+        const now = new Date();
         task.status = 'RUNNING';
-        task.started_at = new Date(); // Reset start time to now for remaining calculation
+        task.started_at = now; // Reset start time to now for remaining calculation
         task.paused_at = null;
         await task.save();
+
+        if (workerId) {
+            await TaskWorkerAssignment.update(
+                { started_at: now },
+                { where: { task_id: taskId, worker_id: workerId, left_at: null, started_at: null } }
+            );
+        }
+
+        await emitTaskUpdate({ task, action: 'resumed', actorWorkerId: workerId });
 
         res.status(200).json({ success: true, task });
     } catch (error) {
@@ -1053,10 +1226,10 @@ export const completeTask = async (req, res) => {
             return res.status(200).json({ success: true, status: 'DONE', task, message: "Task is already completed." });
         }
 
-        // Check if this task is a joint task with multiple active workers
+        // Check if this task is a joint task with multiple active STARTED workers
         const allowsJoint = isJointAllowed(task);
         const activeAssignments = await TaskWorkerAssignment.findAll({
-            where: { task_id: taskId, left_at: null },
+            where: { task_id: taskId, left_at: null, started_at: { [Op.ne]: null } },
             include: [{ model: User, as: 'worker', attributes: ['id', 'name'] }]
         });
 
@@ -1093,6 +1266,25 @@ export const completeTask = async (req, res) => {
                 .filter(a => a.worker_id !== workerId)
                 .map(a => ({ id: a.worker_id, name: a.worker?.name || 'Partner Worker' }));
 
+            const activeIds = activeAssignments.map(a => a.worker_id);
+            await emitCompletionPrompt({
+                task,
+                requesterId: workerId,
+                requesterName: req.user.name,
+                targetWorkerIds: activeIds
+            });
+            await emitTaskUpdate({
+                task,
+                action: 'completion_requested',
+                workerIds: activeIds,
+                actorWorkerId: workerId,
+                extra: {
+                    pending_completion: true,
+                    completion_requested_by: workerId,
+                    completion_requester_name: req.user.name
+                }
+            });
+
             return res.status(200).json({
                 success: true,
                 requires_confirmation: true,
@@ -1120,6 +1312,12 @@ export const completeTask = async (req, res) => {
                 task_id: result.nextTask.id,
                 worker_id: workerId,
                 joined_at: new Date()
+            });
+            await emitTaskUpdate({
+                task: result.nextTask,
+                action: 'assigned',
+                workerIds: [workerId],
+                actorWorkerId: workerId
             });
         }
 
@@ -1161,6 +1359,13 @@ export const respondTaskCompletion = async (req, res) => {
                 task.completion_requested_by = null;
                 task.completion_requested_at = null;
                 await task.save();
+                await emitCompletionCancelled({ task, cancelledByWorkerId: workerId });
+                await emitTaskUpdate({
+                    task,
+                    action: 'completion_cancelled',
+                    actorWorkerId: workerId,
+                    extra: { pending_completion: false }
+                });
                 return res.status(200).json({
                     success: true,
                     status: task.status,
@@ -1202,6 +1407,22 @@ export const respondTaskCompletion = async (req, res) => {
             task.completion_requested_by = null;
             task.completion_requested_at = null;
             await task.save();
+
+            await emitCompletionRejected({
+                task,
+                rejectedByWorkerId: workerId,
+                rejecterName: rejectingUser?.name
+            });
+            await emitTaskUpdate({
+                task,
+                action: 'completion_rejected',
+                actorWorkerId: workerId,
+                extra: {
+                    pending_completion: false,
+                    completion_rejected_by: workerId,
+                    completion_rejecter_name: rejectingUser?.name
+                }
+            });
 
             return res.status(200).json({
                 success: true,
@@ -1330,6 +1551,12 @@ export const acknowledgeAlarm = async (req, res) => {
                     worker_id: workerId,
                     joined_at: new Date()
                 });
+                await emitTaskUpdate({
+                    task: result.nextTask,
+                    action: 'assigned',
+                    workerIds: [workerId],
+                    actorWorkerId: workerId
+                });
             }
             res.status(200).json({ success: true, task: result.task, nextTask: result.nextTask });
         } else {
@@ -1381,30 +1608,36 @@ export const joinTask = async (req, res) => {
         }
 
         const activeAssignments = await TaskWorkerAssignment.findAll({ where: { task_id: taskId, left_at: null } });
-        const oldWorkerCount = activeAssignments.length;
+        const startedAssignments = activeAssignments.filter(a => a.started_at !== null);
+        const oldWorkerCount = startedAssignments.length;
 
-        // Check if already joined
-        if (activeAssignments.some(a => a.worker_id === workerId)) {
+        const existingMyAssignment = activeAssignments.find(a => a.worker_id === workerId);
+        if (existingMyAssignment && existingMyAssignment.started_at !== null) {
             return res.status(400).json({ success: false, message: "Already joined" });
         }
 
-        // Join
-        await TaskWorkerAssignment.create({ task_id: taskId, worker_id: workerId, joined_at: new Date() });
+        const now = new Date();
+        if (existingMyAssignment) {
+            existingMyAssignment.started_at = now;
+            await existingMyAssignment.save();
+        } else {
+            await TaskWorkerAssignment.create({ task_id: taskId, worker_id: workerId, joined_at: now, started_at: now });
+        }
         const newWorkerCount = oldWorkerCount + 1;
 
-        // Recalculate remaining time
-        if (['RUNNING', 'PAUSED', 'NOT_STARTED'].includes(task.status)) {
+        // Recalculate remaining time only based on active started workers
+        if (['RUNNING', 'PAUSED', 'NOT_STARTED'].includes(task.status) && oldWorkerCount > 0) {
             let currentRemaining = task.remaining_seconds;
             if (task.status === 'RUNNING') {
                 const elapsedRealSeconds = calculateElapsedRealSeconds(task.started_at);
-                const effectiveElapsed = elapsedRealSeconds * oldWorkerCount;
-                currentRemaining = task.remaining_seconds - (oldWorkerCount > 0 ? Math.floor(effectiveElapsed / oldWorkerCount) : 0);
-                if (currentRemaining < 0) currentRemaining = 0;
-                task.started_at = new Date(); // reset start time for the new speed
+                currentRemaining = Math.max(0, task.remaining_seconds - elapsedRealSeconds);
+                task.started_at = now; // reset start time for the new speed
             }
             task.remaining_seconds = recalculateRemainingTime(currentRemaining, oldWorkerCount, newWorkerCount);
             await task.save();
         }
+
+        await emitTaskUpdate({ task, action: 'joined', actorWorkerId: workerId });
 
         res.status(200).json({ success: true, task });
     } catch (error) {
@@ -1422,6 +1655,7 @@ export const triggerAlarm = async (req, res) => {
             task.alarm_fired_at = new Date();
             task.remaining_seconds = 0;
             await task.save();
+            await emitWorkerAlarm(task.id);
         }
         res.status(200).json({ success: true, task });
     } catch (error) {
@@ -1541,8 +1775,8 @@ export const getStuckTasks = async (req, res) => {
 
         const stuckTasks = await BatchProductTask.findAll({
             where: {
-                status: { [Op.in]: ['PAUSED', 'NOT_STARTED'] },
-                stage: { [Op.in]: ['WEIGHING', 'SOAKING', 'CUTTING', 'DRYING'] } // pipeline stages only
+                status: { [Op.in]: ['PAUSED', 'NOT_STARTED', 'RUNNING'] },
+                stage: { [Op.in]: ['WEIGHING', 'SOAKING', 'CUTTING', 'DRYING', 'BUCKET_ARRANGE'] }
             },
             include: [
                 { model: Product },
@@ -1557,8 +1791,8 @@ export const getStuckTasks = async (req, res) => {
 
         // Filter:
         // 1. For NOT_STARTED: only show if the worker CURRENTLY has an active assignment (left_at === null).
-        //    If it was reassigned to another worker, left_at is not null, so do not show to this worker!
-        // 2. For PAUSED: only show if no other worker is currently running it.
+        // 2. For RUNNING: only show as pending helper task if joint-allowed and this worker hasn't started yet (started_at === null).
+        // 3. For PAUSED: only show if no other worker is currently actively running it.
         const validStuckTasks = [];
         for (const t of stuckTasks) {
             const myAssignment = (t.worker_assignments || []).find(a => a.worker_id === workerId);
@@ -1566,9 +1800,14 @@ export const getStuckTasks = async (req, res) => {
                 if (myAssignment && myAssignment.left_at === null) {
                     validStuckTasks.push(t);
                 }
+            } else if (t.status === 'RUNNING') {
+                if (isJointAllowed(t) && myAssignment && myAssignment.left_at === null && !myAssignment.started_at) {
+                    const plain = typeof t.toJSON === 'function' ? t.toJSON() : { ...t };
+                    validStuckTasks.push({ ...plain, status: 'NOT_STARTED', _isHelperPending: true });
+                }
             } else if (t.status === 'PAUSED') {
                 const otherActive = await TaskWorkerAssignment.findOne({
-                    where: { task_id: t.id, worker_id: { [Op.ne]: workerId }, left_at: null }
+                    where: { task_id: t.id, worker_id: { [Op.ne]: workerId }, left_at: null, started_at: { [Op.ne]: null } }
                 });
                 if (!otherActive) {
                     validStuckTasks.push(t);
@@ -1617,6 +1856,12 @@ export const forceCompleteTask = async (req, res) => {
                 task_id: result.nextTask.id,
                 worker_id: workerId,
                 joined_at: new Date()
+            });
+            await emitTaskUpdate({
+                task: result.nextTask,
+                action: 'assigned',
+                workerIds: [workerId],
+                actorWorkerId: workerId
             });
         }
 
@@ -1732,7 +1977,7 @@ export const getWorkerLiveTracker = async (req, res) => {
                 {
                     model: TaskWorkerAssignment,
                     as: 'worker_assignments',
-                    where: { worker_id: workerId, left_at: null },
+                    where: { worker_id: workerId, left_at: null, started_at: { [Op.ne]: null } },
                     required: true
                 }
             ]
