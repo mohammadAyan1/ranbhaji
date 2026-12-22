@@ -238,11 +238,39 @@ const fulfillSuccessfulPayment = async ({ paymentTxn, txnId, deliveryTimeSlotFro
     }
 };
 
-// POST /api/payment/phonepe/initiate
-export const initiatePhonePePayment = async (req, res) => {
+// Decode merchantId embedded in PhonePe v2 SDK order JWT (falls back to configured MID/clientId)
+const extractSdkMerchantId = (jwtToken, cfg) => {
+    try {
+        if (jwtToken && typeof jwtToken === "string" && jwtToken.includes(".")) {
+            const payloadB64 = jwtToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+            const decoded = JSON.parse(Buffer.from(payloadB64, "base64").toString("utf8"));
+            if (decoded?.merchantId) return decoded.merchantId;
+        }
+    } catch (_) {
+        // fallback below
+    }
+    if (cfg.merchantId && !cfg.merchantId.includes("aapka_")) return cfg.merchantId;
+    return cfg.clientId;
+};
+
+// Shared handler for Web Checkout (/initiate) and React Native Mobile SDK (/sdk-order or mode="sdk")
+const createPhonePeOrder = async (req, res, forceSdk = false) => {
     const t = await sequelize.transaction();
     try {
-        const { type, package_id, billing_type, address_id, batch_id, delivery_time_slot, items, redirectUrl } = req.body;
+        const {
+            type,
+            package_id,
+            billing_type,
+            address_id,
+            batch_id,
+            delivery_time_slot,
+            items,
+            redirectUrl,
+            mode,
+            platform,
+            flow
+        } = req.body;
+        const isSdkMode = forceSdk || mode === "sdk" || platform === "sdk" || flow === "sdk";
         const user_id = req.user.id;
         const cfg = getPhonePeConfig();
 
@@ -394,10 +422,68 @@ export const initiatePhonePePayment = async (req, res) => {
 
         await t.commit();
 
-        // 1. PhonePe PG v2 (Standard Checkout OAuth Flow)
+        // 1. PhonePe PG v2 (Mobile SDK Order OR Standard Web Checkout OAuth Flow)
         if (cfg.hasV2) {
             try {
                 const accessToken = await getPhonePeV2AccessToken(cfg);
+                const metaInfo = {
+                    udf1: delivery_time_slot ? String(delivery_time_slot).slice(0, 250) : "",
+                    udf2: `USER_${user_id}`,
+                    udf3: type
+                };
+
+                if (isSdkMode) {
+                    const sdkPayloadBody = {
+                        merchantOrderId: customTxnId,
+                        amount: amountInPaise,
+                        expireAfter: 1200,
+                        paymentFlow: {
+                            type: "PG_CHECKOUT"
+                        },
+                        metaInfo
+                    };
+
+                    const sdkResp = await fetch(`${cfg.v2BaseUrl}/checkout/v2/sdk/order`, {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Authorization": `O-Bearer ${accessToken}`
+                        },
+                        body: JSON.stringify(sdkPayloadBody),
+                        signal: AbortSignal.timeout(10000)
+                    });
+
+                    const sdkData = await sdkResp.json().catch(() => ({}));
+                    if (sdkResp.ok && sdkData.orderId && sdkData.token) {
+                        const sdkMerchantId = extractSdkMerchantId(sdkData.token, cfg);
+                        return res.status(200).json({
+                            success: true,
+                            mode: "sdk",
+                            environment: cfg.isSandbox ? "SANDBOX" : "PRODUCTION",
+                            orderId: sdkData.orderId,
+                            token: sdkData.token,
+                            expireAt: sdkData.expireAt || null,
+                            merchantId: sdkMerchantId,
+                            flowId: `USER_${user_id}`,
+                            merchantOrderId: customTxnId,
+                            txnId: customTxnId,
+                            sdkPayload: {
+                                orderId: sdkData.orderId,
+                                merchantId: sdkMerchantId,
+                                token: sdkData.token,
+                                paymentMode: { type: "PAY_PAGE" }
+                            }
+                        });
+                    }
+
+                    console.error("[PhonePe v2 SDK Order Error]", sdkResp.status, sdkData);
+                    await paymentTxn.update({ status: "failed" }).catch(() => {});
+                    return res.status(502).json({
+                        success: false,
+                        message: sdkData.message || sdkData.code || "PhonePe gateway rejected SDK order initiation"
+                    });
+                }
+
                 const v2Payload = {
                     merchantOrderId: customTxnId,
                     amount: amountInPaise,
@@ -409,11 +495,7 @@ export const initiatePhonePePayment = async (req, res) => {
                             redirectUrl: finalRedirectUrl
                         }
                     },
-                    metaInfo: {
-                        udf1: delivery_time_slot ? String(delivery_time_slot).slice(0, 250) : "",
-                        udf2: `USER_${user_id}`,
-                        udf3: type
-                    }
+                    metaInfo
                 };
 
                 const resp = await fetch(`${cfg.v2BaseUrl}/checkout/v2/pay`, {
@@ -451,6 +533,14 @@ export const initiatePhonePePayment = async (req, res) => {
                     message: apiErr.message || "Unable to connect to PhonePe gateway"
                 });
             }
+        }
+
+        if (isSdkMode) {
+            await paymentTxn.update({ status: "failed" }).catch(() => {});
+            return res.status(500).json({
+                success: false,
+                message: "PhonePe PG v2 OAuth credentials are required for Mobile SDK orders."
+            });
         }
 
         // 2. Legacy PhonePe PG v1 Flow (if live v1 credentials are configured)
@@ -523,6 +613,12 @@ export const initiatePhonePePayment = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+// POST /api/payment/phonepe/initiate
+export const initiatePhonePePayment = (req, res) => createPhonePeOrder(req, res, false);
+
+// POST /api/payment/phonepe/sdk-order
+export const initiatePhonePeSdkOrder = (req, res) => createPhonePeOrder(req, res, true);
 
 // Helper to verify status with PhonePe API
 const checkPhonePeOrderState = async (txnId, cfg) => {
