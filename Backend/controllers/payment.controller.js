@@ -387,8 +387,9 @@ export const initiatePhonePePayment = async (req, res) => {
 
         const amountInPaise = Math.round(amount * 100);
         const frontendUrl = process.env.FRONTEND_URL || req.headers.origin || "http://localhost:5173";
+        const redirectSeparator = redirectUrl && redirectUrl.includes("?") ? "&" : "?";
         const finalRedirectUrl = redirectUrl
-            ? `${redirectUrl}?txnId=${customTxnId}&type=${type}`
+            ? `${redirectUrl}${redirectSeparator}txnId=${customTxnId}&type=${type}`
             : `${frontendUrl}/payment-status?txnId=${customTxnId}&type=${type}`;
 
         await t.commit();
@@ -431,7 +432,8 @@ export const initiatePhonePePayment = async (req, res) => {
                         success: true,
                         redirectUrl: data.redirectUrl,
                         orderId: data.orderId || customTxnId,
-                        merchantOrderId: customTxnId
+                        merchantOrderId: customTxnId,
+                        txnId: customTxnId
                     });
                 }
 
@@ -484,7 +486,8 @@ export const initiatePhonePePayment = async (req, res) => {
                     return res.status(200).json({
                         success: true,
                         redirectUrl: data.data.instrumentResponse.redirectInfo.url,
-                        merchantOrderId: customTxnId
+                        merchantOrderId: customTxnId,
+                        txnId: customTxnId
                     });
                 }
                 await paymentTxn.update({ status: "failed" }).catch(() => {});
@@ -502,7 +505,13 @@ export const initiatePhonePePayment = async (req, res) => {
         // 3. Explicit simulation fallback only if allowed when no live credentials exist
         if (cfg.allowSimulation || process.env.NODE_ENV !== "production") {
             const simulatedUrl = `${finalRedirectUrl}&simulated=true`;
-            return res.status(200).json({ success: true, redirectUrl: simulatedUrl, simulatedUrl });
+            return res.status(200).json({
+                success: true,
+                redirectUrl: simulatedUrl,
+                simulatedUrl,
+                merchantOrderId: customTxnId,
+                txnId: customTxnId
+            });
         }
 
         return res.status(500).json({
