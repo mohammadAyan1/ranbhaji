@@ -170,6 +170,11 @@ const runNightlyJob = async () => {
         });
 
         for (const schedule of schedules) {
+            if (schedule.Subscription?.status === 'cancelled' || schedule.WaterSubscription?.status === 'cancelled' || (!schedule.Subscription && !schedule.WaterSubscription)) {
+                console.log(`[CRON] Skipping cancelled/orphaned schedule ${schedule.id}`);
+                await schedule.update({ status: 'skipped' }, { transaction: t });
+                continue;
+            }
             const user = schedule.Subscription?.User || schedule.WaterSubscription?.User;
             if (!user || user.status !== 'active') {
                 console.log(`[CRON] Skipping delivery for deactivated/inactive user (User ID: ${user?.id}) on schedule ${schedule.id}`);

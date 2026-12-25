@@ -9,7 +9,7 @@ import {
 } from "../models/index.js";
 import path from "path";
 import { generateDeliveryDates, generateWaterDeliveryDates } from "../utils/scheduleEngine.js";
-import { getDeliveryTypeInfo, calculateSubscriptionPayableAmount, DELIVERY_TYPE_LABELS } from "../utils/deliveryType.js";
+import { getDeliveryTypeInfo, calculateSubscriptionPayableAmount, DELIVERY_TYPE_LABELS, isCancelledSchedule } from "../utils/deliveryType.js";
 
 const getNetWalletPaidForScheduleIds = async (scheduleIds, transaction = null) => {
     if (!Array.isArray(scheduleIds) || scheduleIds.length === 0) return 0;
@@ -107,6 +107,7 @@ export const getTodayDeliveries = async (req, res) => {
         // Group by user
         const userMap = {};
         for (const sched of schedules) {
+            if (isCancelledSchedule(sched)) continue;
             let user, package_name;
             let addressStr = "No address provided";
             let defaultAddr;
@@ -1378,7 +1379,7 @@ export const getProductDemands = async (req, res) => {
                     include: [
                         { model: User, attributes: ['id', 'name', 'phone', 'status'] }
                     ],
-                    attributes: ['id', 'water_type', 'container', 'capacity_liters', 'bottles_per_delivery']
+                    attributes: ['id', 'status', 'water_type', 'container', 'capacity_liters', 'bottles_per_delivery']
                 },
                 { model: DeliveryItem, as: 'DeliveryItems', required: false, include: [{ model: Product }] },
                 { model: ScheduleSeasonalSelection, as: 'SeasonalSelections', required: false, include: [{ model: Product }] },
@@ -1475,6 +1476,9 @@ export const getProductDemands = async (req, res) => {
         };
 
         for (const schedule of schedules) {
+            if (isCancelledSchedule(schedule)) {
+                continue;
+            }
             const batchName = schedule.Batch ? schedule.Batch.name : null;
             let user = null;
             if (schedule.Subscription && schedule.Subscription.User) {
@@ -1666,8 +1670,8 @@ export const getAdminSeasonalSelections = async (req, res) => {
             ]
         });
 
-        // Filter only those packages that have a SeasonalConfig
-        const seasonalSchedules = schedules.filter(s => s.Subscription && s.Subscription.Package && s.Subscription.Package.SeasonalConfig);
+        // Filter only active/non-cancelled packages that have a SeasonalConfig
+        const seasonalSchedules = schedules.filter(s => !isCancelledSchedule(s) && s.Subscription && s.Subscription.Package && s.Subscription.Package.SeasonalConfig);
 
         const response = [];
 
@@ -1845,6 +1849,7 @@ export const getAllOrdersForDate = async (req, res) => {
         // Fetch all default addresses in one go to avoid N+1
         const allUsersIds = new Set();
         schedules.forEach(s => {
+            if (isCancelledSchedule(s)) return;
             const u = s.Subscription?.User || s.WaterSubscription?.User;
             if (u && u.status === 'active') allUsersIds.add(u.id);
         });
@@ -1937,6 +1942,7 @@ export const getAllOrdersForDate = async (req, res) => {
 
         // Process Schedules (Each schedule is a separate order entry)
         for (const s of schedules) {
+            if (isCancelledSchedule(s)) continue;
             let user = null;
             let address = null;
 
@@ -2720,6 +2726,7 @@ export const getAvailableOrders = async (req, res) => {
         // Group schedules by user to avoid duplicates on the frontend
         const groupedSchedulesMap = {};
         for (const schedule of schedules) {
+            if (isCancelledSchedule(schedule)) continue;
             const user = schedule.Subscription?.User;
             if (!user || user.status !== 'active') continue;
             const userId = user.id;
@@ -3391,7 +3398,7 @@ export const getTodayIncoming = async (req, res) => {
         });
 
         const mySchedules = schedules
-            .filter(s => s.Subscription || s.WaterSubscription)
+            .filter(s => (s.Subscription || s.WaterSubscription) && !isCancelledSchedule(s))
             .map(s => {
                 const obj = s.toJSON();
                 const typeInfo = getDeliveryTypeInfo(obj);
@@ -4198,6 +4205,7 @@ export const getDeliveryBoyDashboard = async (req, res) => {
         };
 
         for (const s of schedules) {
+            if (isCancelledSchedule(s)) continue;
             const formatted = await formatScheduleData(s);
             if (s.status === 'delivered') {
                 delivered.push(formatted);

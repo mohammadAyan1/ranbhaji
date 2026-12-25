@@ -1,6 +1,6 @@
 import { RetailOrder, Subscription, WaterSubscription, User, Package, Batch, DeliverySchedule, MissedProductLog, Product } from "../models/index.js";
 import { Op } from "sequelize";
-import { getDeliveryTypeInfo } from "../utils/deliveryType.js";
+import { getDeliveryTypeInfo, isCancelledSchedule } from "../utils/deliveryType.js";
 
 // GET /api/admin/today-work/orders-for-batch
 export const getOrdersForBatch = async (req, res) => {
@@ -79,6 +79,7 @@ export const getOrdersForBatch = async (req, res) => {
         });
 
         schedules.forEach(s => {
+            if (isCancelledSchedule(s)) return;
             if (s.Subscription) {
                 if (!s.Subscription.User || s.Subscription.User.status !== 'active') return;
                 const typeInfo = getDeliveryTypeInfo(s);

@@ -2,12 +2,17 @@ import { Expo } from 'expo-server-sdk';   // ✅ sahi
 
 const expo = new Expo();
 
-async function sendPushNotifications(tokens, title, body, data = {}) {
+async function sendPushNotifications(tokens, title, body, data = {}, options = {}) {
     const validTokens = tokens.filter((token) => Expo.isExpoPushToken(token));
+    if (validTokens.length === 0) return [];
+
+    const sound = options.sound ?? 'default';
+    const channelId = options.channelId ?? 'default';
+    const priority = options.priority ?? 'default';
 
     const messages = validTokens.map((token) => ({
         to: token,
-        sound: 'default',
+        sound,
         title,
         body,
         data, // Yahan data object pass hoga jiske andar image hoga
@@ -15,7 +20,8 @@ async function sendPushNotifications(tokens, title, body, data = {}) {
         richContent: data?.image ? { image: data.image } : undefined,
         // Optional iOS ke liye mutable content enable karo taaki iOS native app image fetch kar sake (agar extension setup ho)
         mutableContent: true,
-        channelId: 'default',
+        channelId,
+        priority,
     }));
 
     const chunks = expo.chunkPushNotifications(messages);

@@ -4,6 +4,7 @@ import {
     Product, Subscription, SubscriptionItem, WaterSubscription,
     ScheduleSeasonalSelection, RetailOrderItem, PurchaseLog, User
 } from "../models/index.js";
+import { isCancelledSchedule } from "../utils/deliveryType.js";
 
 // Helper to calculate pending purchases (matches /admin/demands and Log Purchase tab)
 const calculatePendingDemands = async (dateStr) => {
@@ -40,7 +41,7 @@ const calculatePendingDemands = async (dateStr) => {
 
     // Calculate demands from delivery schedules
     for (const schedule of schedules) {
-        if (schedule.Subscription && (!schedule.Subscription.User || schedule.Subscription.User.status !== 'active')) {
+        if (schedule.Subscription && (schedule.Subscription.status === 'cancelled' || !schedule.Subscription.User || schedule.Subscription.User.status !== 'active')) {
             continue;
         }
         const dbItems = schedule.DeliveryItems || [];
@@ -135,12 +136,12 @@ export const getDashboardStats = async (req, res) => {
             include: [
                 {
                     model: Subscription,
-                    attributes: ['id'],
+                    attributes: ['id', 'status'],
                     include: [{ model: User, attributes: ['id', 'status'] }]
                 },
                 {
                     model: WaterSubscription,
-                    attributes: ['id'],
+                    attributes: ['id', 'status'],
                     include: [{ model: User, attributes: ['id', 'status'] }]
                 }
             ]
@@ -154,8 +155,9 @@ export const getDashboardStats = async (req, res) => {
             ]
         });
 
-        // Filter only active users (matching /admin/all-orders and dispatch logic)
+        // Filter only active users and non-cancelled subscriptions (matching /admin/all-orders and dispatch logic)
         const activeSchedules = todaySchedules.filter(s => {
+            if (isCancelledSchedule(s)) return false;
             const user = s.Subscription?.User || s.WaterSubscription?.User;
             return user && user.status === 'active';
         });

@@ -143,3 +143,27 @@ export function calculateSubscriptionPayableAmount({
     isPartialDelivery: hasPartialOrMissed
   };
 }
+
+/**
+ * Returns true if a DeliverySchedule is still pending/undelivered and belongs
+ * to a cancelled Subscription or WaterSubscription (or has no parent subscription).
+ * Preserves historical 'delivered' and 'returned' records.
+ */
+export function isCancelledSchedule(schedule) {
+  if (!schedule) return true;
+  if (schedule.status === "delivered" || schedule.status === "returned") {
+    return false;
+  }
+  const hasSub = Boolean(schedule.Subscription);
+  const hasWaterSub = Boolean(schedule.WaterSubscription);
+  if (!hasSub && !hasWaterSub) {
+    return true;
+  }
+  if (hasSub && schedule.Subscription.status === "cancelled") {
+    return true;
+  }
+  if (hasWaterSub && schedule.WaterSubscription.status === "cancelled") {
+    return true;
+  }
+  return false;
+}

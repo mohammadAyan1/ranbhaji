@@ -1,5 +1,5 @@
 import { sequelize } from "../confiq/db.js";
-import { WaterSubscription, User, WalletTransaction, PaymentTransaction, DeliverySchedule, PauseLog, Product, Address, Subscription, Package, UserWaterDiscount } from "../models/index.js";
+import { WaterSubscription, User, WalletTransaction, PaymentTransaction, DeliverySchedule, DeliveryItem, PauseLog, Product, Address, Subscription, Package, UserWaterDiscount } from "../models/index.js";
 import { Op } from "sequelize";
 import { normalizeDateString, getEarliestCutoffDate, getDaysBetween, getDayAfterDate, getDayBeforeDate } from "../utils/helper.js";
 import { generateWaterDeliveryDates, generateDeliveryDates } from "../utils/scheduleEngine.js";
@@ -22,9 +22,14 @@ export const subscribeWater = async (req, res) => {
 
         const subType = type || 'monthly'; // 'monthly' or 'yearly'
 
-        // Check if user already has an active water subscription
+        // Lock user row to serialize concurrent subscribe clicks and avoid duplicate subscriptions
+        await User.findByPk(req.user.id, { transaction: t, lock: t.LOCK.UPDATE });
+
+        // Check if user already has an active water subscription (locked inside transaction to prevent duplicate race)
         const existing = await WaterSubscription.findOne({
-            where: { user_id: req.user.id, status: { [Op.in]: ['active', 'paused'] } }
+            where: { user_id: req.user.id, status: { [Op.in]: ['active', 'paused'] } },
+            transaction: t,
+            lock: t.LOCK.UPDATE
         });
         if (existing) {
             await t.rollback();
@@ -354,12 +359,17 @@ export const confirmWaterStartDate = async (req, res) => {
         }
 
         const sub = await WaterSubscription.findOne({
-            where: { id: water_subscription_id, user_id: req.user.id }
+            where: { id: water_subscription_id, user_id: req.user.id },
+            transaction: t
         });
 
         if (!sub) {
             await t.rollback();
             return res.status(404).json({ success: false, message: "Water subscription not found" });
+        }
+        if (sub.status === 'cancelled') {
+            await t.rollback();
+            return res.status(400).json({ success: false, message: "Cannot confirm start date for a cancelled water subscription" });
         }
         if (sub.start_date) {
             await t.rollback();
@@ -789,12 +799,53 @@ export const restartWaterSubscription = async (req, res) => {
 
 // PATCH /api/water/:id/cancel
 export const cancelWaterSubscription = async (req, res) => {
+    const t = await sequelize.transaction();
     try {
-        const sub = await WaterSubscription.findOne({ where: { id: req.params.id, user_id: req.user.id } });
-        if (!sub) return res.status(404).json({ success: false, message: "Water subscription not found" });
-        await sub.update({ status: 'cancelled' });
-        res.status(200).json({ success: true, message: "Water subscription cancelled" });
+        const sub = await WaterSubscription.findOne({
+            where: { id: req.params.id, user_id: req.user.id },
+            transaction: t
+        });
+        if (!sub) {
+            await t.rollback();
+            return res.status(404).json({ success: false, message: "Water subscription not found" });
+        }
+
+        await sub.update({ status: 'cancelled' }, { transaction: t });
+
+        await PauseLog.update(
+            { status: 'cancelled' },
+            { where: { water_subscription_id: sub.id, status: 'active' }, transaction: t }
+        );
+
+        const pendingSchedules = await DeliverySchedule.findAll({
+            where: {
+                water_subscription_id: sub.id,
+                status: { [Op.in]: ['pending', 'ready_for_delivery'] }
+            },
+            attributes: ['id'],
+            transaction: t
+        });
+
+        const pendingIds = pendingSchedules.map(s => s.id);
+        if (pendingIds.length > 0) {
+            await DeliveryItem.destroy({
+                where: { schedule_id: { [Op.in]: pendingIds } },
+                transaction: t
+            });
+            await DeliverySchedule.destroy({
+                where: { id: { [Op.in]: pendingIds } },
+                transaction: t
+            });
+        }
+
+        await t.commit();
+        res.status(200).json({
+            success: true,
+            message: "Water subscription cancelled and pending orders removed",
+            removed_schedules: pendingIds.length
+        });
     } catch (error) {
+        await t.rollback();
         res.status(500).json({ success: false, message: error.message });
     }
 };

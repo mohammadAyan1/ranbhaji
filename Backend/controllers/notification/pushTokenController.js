@@ -3,11 +3,11 @@ import pool from "../../confiq/db.js";
 export const savePushToken = async (req, res) => {
     try {
         const userId = req.user.id;
-        const { pushToken } = req.body;
+        const pushToken = req.body?.pushToken || req.body?.token;
 
         const roleChecker = req.user?.role?.toLowerCase();
 
-        if (roleChecker !== "user" && roleChecker !== "admin") {
+        if (!["user", "admin", "delivery"].includes(roleChecker)) {
             return res.status(403).json({
                 success: false,
                 message: "You are not allowed to perform this task",

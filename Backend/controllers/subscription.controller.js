@@ -906,12 +906,57 @@ export const restartSubscription = async (req, res) => {
 
 // PATCH /api/subscriptions/:id/cancel
 export const cancelSubscription = async (req, res) => {
+    const t = await sequelize.transaction();
     try {
-        const subscription = await Subscription.findOne({ where: { id: req.params.id, user_id: req.user.id } });
-        if (!subscription) return res.status(404).json({ success: false, message: "Subscription not found" });
-        await subscription.update({ status: 'cancelled' });
-        res.status(200).json({ success: true, message: "Subscription cancelled" });
+        const subscription = await Subscription.findOne({
+            where: { id: req.params.id, user_id: req.user.id },
+            transaction: t
+        });
+        if (!subscription) {
+            await t.rollback();
+            return res.status(404).json({ success: false, message: "Subscription not found" });
+        }
+
+        await subscription.update({ status: 'cancelled' }, { transaction: t });
+
+        await PauseLog.update(
+            { status: 'cancelled' },
+            { where: { subscription_id: subscription.id, status: 'active' }, transaction: t }
+        );
+
+        const pendingSchedules = await DeliverySchedule.findAll({
+            where: {
+                subscription_id: subscription.id,
+                status: { [Op.in]: ['pending', 'ready_for_delivery'] }
+            },
+            attributes: ['id'],
+            transaction: t
+        });
+
+        const pendingIds = pendingSchedules.map(s => s.id);
+        if (pendingIds.length > 0) {
+            await DeliveryItem.destroy({
+                where: { schedule_id: { [Op.in]: pendingIds } },
+                transaction: t
+            });
+            await ScheduleSeasonalSelection.destroy({
+                where: { schedule_id: { [Op.in]: pendingIds } },
+                transaction: t
+            });
+            await DeliverySchedule.destroy({
+                where: { id: { [Op.in]: pendingIds } },
+                transaction: t
+            });
+        }
+
+        await t.commit();
+        res.status(200).json({
+            success: true,
+            message: "Subscription cancelled and pending orders removed",
+            removed_schedules: pendingIds.length
+        });
     } catch (error) {
+        await t.rollback();
         res.status(500).json({ success: false, message: error.message });
     }
 };

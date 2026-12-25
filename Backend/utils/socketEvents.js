@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
-import { User, TaskWorkerAssignment, BatchProductTask, Product } from "../models/index.js";
+import { User, TaskWorkerAssignment, BatchProductTask, Product, PushToken } from "../models/index.js";
+import sendPushNotifications from "./sendPushNotification.js";
 
 let ioInstance = null;
 let cachedControllers = null;
@@ -475,6 +476,70 @@ export const emitWorkerAlarm = async (taskOrId) => {
                 serverTime: new Date().toISOString()
             }
         );
+
+        // Also send remote Expo push notifications to assigned workers so killed/offline-socket phones still ring
+        if (activeWorkerIds.length > 0) {
+            PushToken.findAll({
+                where: { userId: activeWorkerIds }
+            }).then((tokenRows) => {
+                if (!Array.isArray(tokenRows) || tokenRows.length === 0) return;
+
+                const prod = taskPlain.Product || {};
+                const prodName = prod.name || "Product";
+                const prodHindi = prod.hindi_name ? ` (${prod.hindi_name})` : "";
+                const stageUpper = String(taskPlain.stage || "").toUpperCase();
+                const title = stageUpper.includes("DRY")
+                    ? "🚨 Drying Complete! (सुखाना पूर्ण)"
+                    : "🚨 Soaking Complete! (भिगोना पूर्ण)";
+                const body = `${prodName}${prodHindi} - समय पूरा हो गया है! अलार्म बंद करने के लिए खोलें।`;
+
+                const pushData = {
+                    type: "TASK_ALARM",
+                    taskId,
+                    stage: taskPlain.stage,
+                    batch_id: batchId,
+                    task: {
+                        id: taskId,
+                        batch_id: batchId,
+                        product_id: taskPlain.product_id,
+                        stage: taskPlain.stage,
+                        drying_mode: taskPlain.drying_mode || null,
+                        status: "ALARM",
+                        quantity_grams: taskPlain.quantity_grams || null,
+                        product_name: prodName,
+                        product_hindi_name: prod.hindi_name || "",
+                        Product: {
+                            id: prod.id || taskPlain.product_id,
+                            name: prodName,
+                            hindi_name: prod.hindi_name || "",
+                            image_url: prod.image_url || null
+                        }
+                    }
+                };
+
+                return Promise.all(
+                    tokenRows
+                        .filter((r) => r && r.token)
+                        .map((r) => {
+                            const numId = parseInt(r.userId, 10) || 1;
+                            const soundIdx = numId % 5 === 0 ? 5 : numId % 5;
+                            return sendPushNotifications(
+                                [r.token],
+                                title,
+                                body,
+                                pushData,
+                                {
+                                    channelId: `worker-alarm-${soundIdx}`,
+                                    sound: `alarm${soundIdx}.wav`,
+                                    priority: "high"
+                                }
+                            );
+                        })
+                );
+            }).catch((pushErr) => {
+                console.warn("[Socket] Remote alarm push note:", pushErr?.message);
+            });
+        }
     } catch (err) {
         console.warn("[Socket] emitWorkerAlarm note:", err?.message);
     }

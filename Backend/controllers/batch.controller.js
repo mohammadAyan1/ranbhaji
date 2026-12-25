@@ -6,6 +6,7 @@ import {
     BatchProcessingLog, User, PackageSeasonalPool,
     BatchProductTask, TaskWorkerAssignment
 } from "../models/index.js";
+import { isCancelledSchedule } from "../utils/deliveryType.js";
 
 // POST /api/admin/batches
 export const createBatch = async (req, res) => {
@@ -142,6 +143,7 @@ export const computeBatchDemandHelper = async (batch_id, date, options = {}) => 
     // Note: Water orders are strictly excluded as water does not undergo kitchen processing (weighing, soaking, cutting, drying, bucket arrange)
     const uniqueUsers = new Set();
     schedules.forEach(schedule => {
+        if (isCancelledSchedule(schedule)) return;
         if (schedule.Subscription && schedule.Subscription.User && schedule.Subscription.User.status === 'active') {
             uniqueUsers.add(schedule.Subscription.User.id);
         }
@@ -208,6 +210,7 @@ export const computeBatchDemandHelper = async (batch_id, date, options = {}) => 
     });
 
     schedules.forEach(schedule => {
+        if (isCancelledSchedule(schedule)) return;
         let currentUser = null;
         if (schedule.Subscription && schedule.Subscription.User) currentUser = schedule.Subscription.User;
         else if (schedule.WaterSubscription && schedule.WaterSubscription.User) currentUser = schedule.WaterSubscription.User;
