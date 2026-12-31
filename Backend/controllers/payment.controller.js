@@ -238,8 +238,9 @@ const fulfillSuccessfulPayment = async ({ paymentTxn, txnId, deliveryTimeSlotFro
     }
 };
 
-// Decode merchantId embedded in PhonePe v2 SDK order JWT (falls back to configured MID/clientId)
+// Resolve public merchantId for PhonePe Mobile SDK (prefer configured PHONEPE_MERCHANT_ID, fallback to JWT / clientId)
 const extractSdkMerchantId = (jwtToken, cfg) => {
+    if (cfg.merchantId && !cfg.merchantId.includes("aapka_")) return cfg.merchantId;
     try {
         if (jwtToken && typeof jwtToken === "string" && jwtToken.includes(".")) {
             const payloadB64 = jwtToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
@@ -249,11 +250,10 @@ const extractSdkMerchantId = (jwtToken, cfg) => {
     } catch (_) {
         // fallback below
     }
-    if (cfg.merchantId && !cfg.merchantId.includes("aapka_")) return cfg.merchantId;
     return cfg.clientId;
 };
 
-// Shared handler for Web Checkout (/initiate) and React Native Mobile SDK (/sdk-order or mode="sdk")
+// Shared handler for Web Checkout (/initiate) and React Native Mobile SDK (/sdk-order, /sdk/initiate, or mode="sdk" / platform="android"|"ios")
 const createPhonePeOrder = async (req, res, forceSdk = false) => {
     const t = await sequelize.transaction();
     try {
@@ -268,9 +268,21 @@ const createPhonePeOrder = async (req, res, forceSdk = false) => {
             redirectUrl,
             mode,
             platform,
-            flow
+            flow,
+            sdk
         } = req.body;
-        const isSdkMode = forceSdk || mode === "sdk" || platform === "sdk" || flow === "sdk";
+        const normPlatform = typeof platform === "string" ? platform.trim().toLowerCase() : "";
+        const normMode = typeof mode === "string" ? mode.trim().toLowerCase() : "";
+        const normFlow = typeof flow === "string" ? flow.trim().toLowerCase() : "";
+        const isSdkMode = Boolean(
+            forceSdk ||
+            sdk === true ||
+            normMode === "sdk" ||
+            normFlow === "sdk" ||
+            normPlatform === "sdk" ||
+            normPlatform === "android" ||
+            normPlatform === "ios"
+        );
         const user_id = req.user.id;
         const cfg = getPhonePeConfig();
 
